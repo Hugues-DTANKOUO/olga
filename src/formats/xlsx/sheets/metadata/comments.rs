@@ -74,6 +74,7 @@ struct ParsedComment {
 /// because Office 365 writes a downgrade-stub into legacy when a threaded
 /// thread exists for the cell (so the legacy version is essentially noise
 /// from a modern reader's perspective).
+#[allow(clippy::too_many_arguments)]
 pub(in super::super) fn enrich_sheet_comments(
     archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
     workbook_path: &str,
