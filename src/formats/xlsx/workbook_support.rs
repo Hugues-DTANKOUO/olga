@@ -239,10 +239,10 @@ fn resolve_num_fmt_code(num_fmt_id: Option<u32>, custom: &HashMap<u32, String>) 
 /// because they are the only ids that are *implicit* — not declared in
 /// `<numFmts>`.
 ///
-/// IDs not listed here (5-8, 23-36, 41-44) are reserved in ECMA-376 and
-/// have no portable canonical representation — authoring tools re-export
-/// them as custom numFmts when used. We classify as `Default` rather than
-/// guess.
+/// IDs 5-8 and 41-44 are the currency and accounting formats; the spec leaves
+/// their symbol to the locale and Excel writes the ids without a declaration.
+/// IDs not listed here (23-36 and above 49) depend on the locale entirely and
+/// classify as `Default` rather than guess.
 fn builtin_num_fmt_code(id: u32) -> Option<&'static str> {
     match id {
         0 => Some("General"),
@@ -250,6 +250,10 @@ fn builtin_num_fmt_code(id: u32) -> Option<&'static str> {
         2 => Some("0.00"),
         3 => Some("#,##0"),
         4 => Some("#,##0.00"),
+        5 => Some(r##""$"#,##0_);\("$"#,##0\)"##),
+        6 => Some(r##""$"#,##0_);[Red]\("$"#,##0\)"##),
+        7 => Some(r##""$"#,##0.00_);\("$"#,##0.00\)"##),
+        8 => Some(r##""$"#,##0.00_);[Red]\("$"#,##0.00\)"##),
         9 => Some("0%"),
         10 => Some("0.00%"),
         11 => Some("0.00E+00"),
@@ -268,6 +272,10 @@ fn builtin_num_fmt_code(id: u32) -> Option<&'static str> {
         38 => Some("#,##0 ;[Red](#,##0)"),
         39 => Some("#,##0.00;(#,##0.00)"),
         40 => Some("#,##0.00;[Red](#,##0.00)"),
+        41 => Some(r##"_(* #,##0_);_(* \(#,##0\);_(* "-"_);_(@_)"##),
+        42 => Some(r##"_("$"* #,##0_);_("$"* \(#,##0\);_("$"* "-"_);_(@_)"##),
+        43 => Some(r##"_(* #,##0.00_);_(* \(#,##0.00\);_(* "-"??_);_(@_)"##),
+        44 => Some(r##"_("$"* #,##0.00_);_("$"* \(#,##0.00\);_("$"* "-"??_);_(@_)"##),
         45 => Some("mm:ss"),
         46 => Some("[h]:mm:ss"),
         47 => Some("mmss.0"),
@@ -284,6 +292,7 @@ fn parse_xml_bool(value: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::formats::xlsx::number_format::{FormatOptions, format_value};
 
     #[test]
     fn shared_strings_keep_their_index_and_only_their_text() {
@@ -412,15 +421,33 @@ mod tests {
 
     #[test]
     fn reserved_builtin_ids_fall_through_to_default() {
-        // numFmtId 5-8 are reserved (currency-like) but have no portable
-        // canonical string; classify as Default.
+        // numFmtId 23-36 depend on the locale; classify as Default.
         let xml = br#"<?xml version="1.0"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <cellXfs count="1">
-    <xf numFmtId="5"/>
+    <xf numFmtId="23"/>
   </cellXfs>
 </styleSheet>"#;
         let profile = parse_style_profile(xml).unwrap();
         assert_eq!(profile.format_for_style(Some(0)), CellNumberFormat::Default);
+    }
+
+    #[test]
+    fn builtin_currency_and_accounting_ids_have_codes() {
+        let cases = [
+            (5, 1234.5, "$1,235 "),
+            (6, -1234.5, "($1,235)"),
+            (7, 1234.5, "$1,234.50 "),
+            (8, -1234.5, "($1,234.50)"),
+            (41, -1234.0, " (1,234)"),
+            (42, 1234.0, " $1,234 "),
+            (43, 0.0, " -   "),
+            (44, 1234.5, " $1,234.50 "),
+        ];
+        for (id, value, expected) in cases {
+            let code = builtin_num_fmt_code(id).unwrap();
+            let shown = format_value(value, code, &FormatOptions::default());
+            assert_eq!(shown.text, expected, "numFmtId {id}");
+        }
     }
 }

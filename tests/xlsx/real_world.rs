@@ -144,6 +144,38 @@ fn escaped_characters_are_decoded() {
     assert_eq!(texts(&result), ["café _x0041_"]);
 }
 
+#[test]
+fn numbers_show_what_excel_shows() {
+    let styles = format!(
+        r##"<styleSheet xmlns="{MAIN}"><numFmts count="3">
+  <numFmt numFmtId="164" formatCode="#,##0.00\ [$€-40C]"/>
+  <numFmt numFmtId="165" formatCode="General&quot; kg&quot;"/>
+  <numFmt numFmtId="166" formatCode="@"/>
+</numFmts><cellXfs count="5">
+  <xf numFmtId="0"/><xf numFmtId="164"/><xf numFmtId="165"/><xf numFmtId="166"/><xf numFmtId="7"/>
+</cellXfs></styleSheet>"##
+    );
+    let cases = [
+        (0, "19.989999999999998", "19.99"),
+        (0, "4012888888881881", "4012888888881881"),
+        (0, "1.23456789012E+11", "123456789012"),
+        (1, "1234.5", "1,234.50 €"),
+        (2, "5.0999999999999996", "5.1 kg"),
+        (3, "0.10000000000000001", "0.10000000000000001"),
+        (4, "-1234.5", "($1,234.50)"),
+    ];
+    let rows: String = cases
+        .iter()
+        .map(|(style, value, _)| format!(r#"<row><c s="{style}"><v>{value}</v></c></row>"#))
+        .collect();
+    let result = decode_sheet(
+        &format!("<sheetData>{rows}</sheetData>"),
+        &[("xl/styles.xml", &styles)],
+    );
+    assert_eq!(texts(&result), cases.map(|(_, _, shown)| shown));
+    assert!(result.warnings.is_empty(), "{:?}", result.warnings);
+}
+
 /// Two declared tables, with a title, a side note and a total around them.
 fn sheet_with_tables() -> DecodeResult {
     let cell = |reference: &str, text: &str| {

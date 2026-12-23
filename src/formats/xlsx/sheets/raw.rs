@@ -10,7 +10,8 @@ use crate::error::{Warning, WarningKind};
 use crate::formats::xml_utils::{attr_value, local_name, resolve_general_ref};
 
 use super::super::number_format::{
-    CellNumberFormat, FormatOptions, format_value, push_format_warnings_into,
+    CellNumberFormat, FormatOptions, format_unstyled_number, format_value, is_general_code,
+    push_format_warnings_into,
 };
 use super::super::rich_text::{RichText, unescape_xstring};
 use super::WorkbookContext;
@@ -258,13 +259,18 @@ fn numeric_text(
     workbook: &WorkbookContext,
     warnings: &mut Vec<Warning>,
 ) -> String {
-    if matches!(
-        workbook.styles.format_for_style(style),
-        CellNumberFormat::Default | CellNumberFormat::Text
-    ) {
+    let styles = &workbook.styles;
+    if styles.format_for_style(style) == CellNumberFormat::Text {
         return value;
     }
-    let Ok(number) = value.trim().parse::<f64>() else {
+    let Some(code) = styles
+        .format_code_for_style(style)
+        .filter(|code| !is_general_code(code))
+    else {
+        return format_unstyled_number(&value);
+    };
+    let number = value.trim().parse::<f64>().ok().filter(|n| n.is_finite());
+    let Some(number) = number else {
         if !value.trim().is_empty() {
             warnings.push(Warning {
                 kind: WarningKind::MalformedContent,
@@ -274,7 +280,6 @@ fn numeric_text(
         }
         return value;
     };
-    let code = workbook.styles.format_code_for_style(style).unwrap_or("");
     let options = FormatOptions {
         date_1904: workbook.date_1904,
     };
