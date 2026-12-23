@@ -242,3 +242,103 @@ fn text_printed_sideways_comes_after_the_page() {
         + "BT /F1 9 Tf 0 1 -1 0 30 300 Tm (Side note) Tj ET";
     assert_eq!(text(&page(&content)), ["Body of the page", "Side note"]);
 }
+
+/// A tagged page: one text per line, `(x, y, text)`, numbered in order, and
+/// the structure that refers to them.
+fn tagged(texts: &[(f32, f32, &str)], structure: &str) -> Vec<u8> {
+    let content: String = texts
+        .iter()
+        .enumerate()
+        .map(|(mcid, (x, y, text))| {
+            format!("/P << /MCID {mcid} >> BDC {}EMC\n", text_at(*x, *y, text))
+        })
+        .collect();
+    let pdf = Pdf::new().page("/StructParents 0", &content);
+    let root = pdf.next();
+    let structure = structure.replace("<<", &format!("<< /Pg {} 0 R", root - 1));
+    pdf.catalog(&format!(
+        "/MarkInfo << /Marked true >> /StructTreeRoot {root} 0 R"
+    ))
+    .object(format!("<< /Type /StructTreeRoot /K [{structure}] >>"))
+    .build()
+}
+
+/// Titles, paragraphs and sections, each section in brackets.
+fn outline(pdf: Vec<u8>) -> String {
+    fn walk(value: &Value, out: &mut String) {
+        for item in value.as_array().into_iter().flatten() {
+            let is_section = item["type"] == "section";
+            out.push_str(if is_section { "[ " } else { "" });
+            if let Some(text) = item["text"].as_str() {
+                out.push_str(text);
+                out.push(' ');
+            }
+            walk(&item["children"], out);
+            out.push_str(if is_section { "] " } else { "" });
+        }
+    }
+    let doc = Document::open_bytes(pdf, None).expect("opens");
+    let mut out = String::new();
+    walk(&doc.to_json().expect("structures")["elements"], &mut out);
+    out.trim_end().to_string()
+}
+
+#[test]
+fn the_text_that_opens_or_closes_a_section_is_kept() {
+    let pdf = tagged(
+        &[
+            (72.0, 700.0, "Alone in its section."),
+            (72.0, 650.0, "First of two."),
+            (72.0, 600.0, "Second of two."),
+            (72.0, 550.0, "After the sections."),
+        ],
+        "<< /S /Sect /K [<< /S /P /K 0 >>] >>
+         << /S /Sect /K [<< /S /Figure >>] >>
+         << /S /Sect /K [<< /S /Div /K [<< /S /P /K 1 >>] >> << /S /P /K 2 >>] >>
+         << /S /P /K 3 >>",
+    );
+    assert_eq!(
+        outline(pdf),
+        "[ Alone in its section. ] [ [ First of two. ] Second of two. ] After the sections."
+    );
+}
+
+#[test]
+fn sections_side_by_side_do_not_swallow_what_follows() {
+    let pdf = tagged(
+        &[
+            (72.0, 700.0, "Left"),
+            (320.0, 700.0, "Right"),
+            (72.0, 600.0, "Below them."),
+        ],
+        "<< /S /Sect /K [<< /S /P /K 0 >>] >>
+         << /S /Sect /K [<< /S /P /K 1 >>] >>
+         << /S /P /K 2 >>",
+    );
+    let outline = outline(pdf);
+    assert!(outline.ends_with("] Below them."), "{outline}");
+    assert!(outline.contains("Left"), "{outline}");
+    assert!(outline.contains("Right"), "{outline}");
+}
+
+#[test]
+fn a_division_in_a_cell_stays_in_the_table() {
+    let cell = |mcid| format!("<< /S /TD /K [<< /S /Div /K [<< /S /P /K {mcid} >>] >>] >>");
+    let row = |a, b| format!("<< /S /TR /K [{} {}] >>", cell(a), cell(b));
+    let pdf = tagged(
+        &[
+            (72.0, 700.0, "a1"),
+            (320.0, 700.0, "b1"),
+            (72.0, 680.0, "a2"),
+            (320.0, 680.0, "b2"),
+        ],
+        &format!("<< /S /Table /K [{} {}] >>", row(0, 1), row(2, 3)),
+    );
+    let doc = Document::open_bytes(pdf, None).expect("opens");
+    let tables = doc.tables();
+    assert_eq!(tables.len(), 1);
+    let json = doc.to_json().expect("structures")["elements"].to_string();
+    for text in ["a1", "b1", "a2", "b2"] {
+        assert!(json.contains(text), "{json}");
+    }
+}

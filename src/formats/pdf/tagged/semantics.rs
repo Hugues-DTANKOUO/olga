@@ -145,12 +145,6 @@ pub(super) fn image_alt_text_for(elem: &StructElem) -> Option<String> {
     }
 }
 
-pub(super) fn add_hint_if_missing(hints: &mut Vec<SemanticHint>, hint: SemanticHint) {
-    if !hints.contains(&hint) {
-        hints.push(hint);
-    }
-}
-
 pub(super) fn extract_language_from_attributes(
     attributes: &HashMap<String, Object>,
 ) -> Option<String> {

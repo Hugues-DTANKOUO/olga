@@ -38,6 +38,7 @@ is the single foundational cut that establishes the baseline.
 ### Fixed
 
 - **PDF:** rotated pages, crop boxes, user units, tall pages, superscripts, Hebrew, form fields, notes and links with unusual rectangles are read where a viewer shows them.
+- **Tagged PDF:** the first and last text of each section was missing from the JSON tree; a section holding one paragraph lost it.
 - **DOCX:** text around text boxes, tabs, symbols, equations and moved text are kept; lists carry the numbers Word shows, also when a style numbers them; header rows, merged cells and skipped columns stay in place; VML pictures are found.
 - **XLSX:** numbers, currencies, fractions, durations and dates are shown as Excel shows them; an unreadable cell costs only itself.
 - **HTML:** loose text, nested lists, nested tables and links stay in document order; legacy encodings are decoded as browsers do.
@@ -46,7 +47,7 @@ is the single foundational cut that establishes the baseline.
 ### Security
 
 - Deeply nested PDF, DOCX and HTML files no longer overflow the stack, which ended the whole process.
-- Wide spans, sparse tables, long number formats and repeated images no longer cost memory or time out of proportion with the file.
+- Deep structure trees, wide spans, sparse tables, long number formats and repeated images no longer cost memory or time out of proportion with the file.
 - A panic inside the PDF library becomes a decode error.
 
 ## [0.1.3] — 2026-05-26

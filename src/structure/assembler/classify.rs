@@ -22,12 +22,6 @@ impl Assembler {
 
         for hint in &prim.hints {
             match &hint.kind {
-                HintKind::SectionStart { title } => {
-                    candidate!(best, 0, PrimaryRole::SectionStart { title });
-                }
-                HintKind::SectionEnd => {
-                    candidate!(best, 0, PrimaryRole::SectionEnd);
-                }
                 HintKind::TableCell {
                     row,
                     col,
@@ -191,7 +185,10 @@ impl Assembler {
                         }
                     );
                 }
-                HintKind::InTable { .. }
+                // Boundaries around the primitive, not what it is.
+                HintKind::SectionStart { .. }
+                | HintKind::SectionEnd
+                | HintKind::InTable { .. }
                 | HintKind::Link { .. }
                 | HintKind::Emphasis
                 | HintKind::Strong

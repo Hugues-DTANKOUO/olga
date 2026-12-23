@@ -110,10 +110,6 @@ pub(super) struct ListItemAcc {
 
 #[derive(Debug)]
 pub(super) enum PrimaryRole<'a> {
-    SectionStart {
-        title: &'a Option<String>,
-    },
-    SectionEnd,
     Heading {
         level: u8,
         confidence: f32,

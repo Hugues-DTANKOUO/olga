@@ -10,6 +10,9 @@ use super::semantics::{
 };
 use super::*;
 
+/// Deeper sections are read as part of the ones that hold them.
+const MAX_SECTION_DEPTH: usize = 32;
+
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct TaggedSupportSummary {
     pub(super) alt_text_without_mcid: u32,
@@ -132,7 +135,12 @@ fn traverse_structure_element(
         expansion_text.clone(),
         elem.source_role.as_deref(),
     );
-    if let Some(start_hint) = section_start_hint_for(elem) {
+    // Those of a table or a list are part of it.
+    let can_open_section = state.section_depth < MAX_SECTION_DEPTH
+        && state.table_stack.is_empty()
+        && state.list_stack.is_empty();
+    if can_open_section && let Some(start_hint) = section_start_hint_for(elem) {
+        state.section_depth += 1;
         push_page_scoped_reading_item(
             page_contexts,
             node.first_page,
@@ -213,7 +221,8 @@ fn traverse_structure_element(
         }
     }
 
-    if let Some(end_hint) = section_end_hint_for(elem) {
+    if can_open_section && let Some(end_hint) = section_end_hint_for(elem) {
+        state.section_depth -= 1;
         push_page_scoped_reading_item(
             page_contexts,
             node.last_page,

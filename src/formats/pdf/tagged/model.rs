@@ -242,6 +242,7 @@ pub(crate) struct ListContext {
 pub(crate) struct TraversalState {
     /// Position of the next element in the outline.
     pub(super) next_node: usize,
+    pub(super) section_depth: usize,
     pub(super) block_stack: Vec<BlockSemantic>,
     pub(super) table_stack: Vec<TableState>,
     pub(super) table_count: u32,

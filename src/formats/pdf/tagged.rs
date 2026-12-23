@@ -11,8 +11,6 @@ mod text_apply;
 #[path = "tagged/traversal.rs"]
 mod traversal;
 
-use semantics::add_hint_if_missing;
-
 pub(crate) use load::{bind_alt_text_to_image_appearances, load_tagged_pdf_context};
 pub(crate) use model::{
     BlockSemantic, ImageAltBinding, ImageAltTextResolution, ListContext, RowState,

@@ -176,7 +176,10 @@ impl Assembler {
 
                     if has_heading {
                         emitted_lines.insert(*line_idx);
+                        let marks = Self::section_marks(vline, &flush.primitives);
+                        let after = self.enter_sections(&marks, flush.page);
                         self.emit_merged_heading(vline, &flush.primitives, flush.page);
+                        self.apply_section_marks(after, flush.page);
                         continue;
                     }
                 }
@@ -195,13 +198,22 @@ impl Assembler {
 
                     if !has_table {
                         emitted_lines.insert(*line_idx);
+                        let marks = Self::section_marks(vline, &flush.primitives);
+                        let after = self.enter_sections(&marks, flush.page);
                         self.emit_aligned_line(vline, &flush.primitives, flush.page);
+                        self.apply_section_marks(after, flush.page);
                         continue;
                     }
                 }
             }
 
-            self.process_primitive(prim, flush.page);
+            let marks: Vec<_> = sections::section_marks_of(prim).collect();
+            let after = self.enter_sections(&marks, flush.page);
+            // Some formats mark sections with an empty primitive.
+            if marks.is_empty() || !prim.text_content().is_some_and(str::is_empty) {
+                self.process_primitive(prim, flush.page);
+            }
+            self.apply_section_marks(after, flush.page);
         }
     }
 
@@ -263,27 +275,6 @@ impl Assembler {
         }
 
         match role {
-            PrimaryRole::SectionStart { title } => {
-                self.flush_text_acc();
-                self.close_tables();
-                self.close_list();
-                let level = self.infer_section_level();
-                self.open_section(level, title.clone(), page);
-            }
-            PrimaryRole::SectionEnd => {
-                self.flush_text_acc();
-                self.close_tables();
-                self.close_list();
-                if self.section_stack.is_empty() {
-                    self.warnings.push(Warning {
-                        kind: WarningKind::UnexpectedStructure,
-                        message: "SectionEnd without matching SectionStart".to_string(),
-                        page: Some(page),
-                    });
-                } else {
-                    self.close_top_section();
-                }
-            }
             PrimaryRole::Heading { level, confidence } => {
                 self.close_tables();
                 self.close_list();
