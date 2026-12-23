@@ -39,7 +39,6 @@ use crate::formats::package::decode_xml;
 use crate::formats::xlsx::rich_text::RichText;
 use crate::formats::xml_utils::{attr_value, local_name, resolve_general_ref};
 
-use super::super::super::types::SheetNativeMetadata;
 use super::cells::parse_cell_ref;
 use super::relationships::{
     parse_relationship_targets, read_zip_entry_raw, relationships_path_for_part,
@@ -67,23 +66,22 @@ struct ParsedComment {
     parent_id: Option<String>,
 }
 
-/// Walk the worksheet's relationships graph and merge every comment for
-/// the sheet into `metadata.comments`.
+/// Walk the worksheet's relationships graph and collect every comment of
+/// the sheet, by row and column.
 ///
 /// Threaded comments take priority over legacy notes for the same cell,
 /// because Office 365 writes a downgrade-stub into legacy when a threaded
 /// thread exists for the cell (so the legacy version is essentially noise
 /// from a modern reader's perspective).
-pub(in super::super) fn enrich_sheet_comments(
+pub(in super::super) fn sheet_comments(
     archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
     workbook_path: &str,
     sheet_name: &str,
     sheet_path: &str,
     rels_xml: &[u8],
-    metadata: &mut SheetNativeMetadata,
     page: u32,
     warnings: &mut Vec<Warning>,
-) {
+) -> BTreeMap<(u32, u32), String> {
     let mut rendered: BTreeMap<(u32, u32), String> = BTreeMap::new();
 
     let legacy_targets = match parse_relationship_targets(rels_xml, Some(LEGACY_COMMENTS_REL)) {
@@ -170,7 +168,7 @@ pub(in super::super) fn enrich_sheet_comments(
         }
     }
 
-    metadata.comments = rendered;
+    rendered
 }
 
 /// Render a single legacy or threaded comment as `Author: text`.

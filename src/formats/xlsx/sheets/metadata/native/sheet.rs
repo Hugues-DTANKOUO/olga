@@ -11,7 +11,7 @@ use crate::formats::xlsx::sheets::PendingSheetHyperlink;
 use crate::formats::xlsx::types::{SheetHyperlink, SheetNativeMetadata};
 
 use super::super::cells::{parse_cell_range, parse_cell_rect_ref};
-use super::super::comments::enrich_sheet_comments;
+use super::super::comments::sheet_comments;
 use super::super::relationships::{
     parse_relationship_targets, read_zip_entry_optional, read_zip_entry_raw,
     relationships_path_for_part, resolve_relationship_target,
@@ -141,13 +141,12 @@ pub(in super::super::super) fn parse_sheet_native_metadata(
     let rels_xml = read_zip_entry_optional(archive, &rels_path, Some(page), warnings);
 
     if let Some(rels_xml) = rels_xml.as_deref() {
-        enrich_sheet_comments(
+        metadata.comments = sheet_comments(
             archive,
             workbook_path,
             sheet_name,
             sheet_path,
             rels_xml,
-            &mut metadata,
             page,
             warnings,
         );
