@@ -2,7 +2,7 @@
 
 use olga::api::{Document, Error};
 use olga::formats::pdf::PdfDecoder;
-use olga::model::PrimitiveKind;
+use olga::model::{Primitive, PrimitiveKind};
 use olga::output::spatial;
 use olga::traits::{DecodeResult, FormatDecoder};
 
@@ -102,6 +102,38 @@ fn very_deep_nesting_does_not_overflow_the_stack() {
     let _ = PdfDecoder.metadata(&pdf);
     let _ = PdfDecoder.decode(pdf.clone());
     let _ = spatial::render_from_bytes(&pdf, &Default::default());
+}
+
+/// Each level of a structure tree is visited once, whatever the depth.
+#[test]
+fn a_deep_structure_tree_is_read_in_time() {
+    const DEPTH: usize = 20_000;
+    let mut pdf = Pdf::new().page(
+        "/StructParents 0",
+        "/P << /MCID 0 >> BDC BT /F1 12 Tf 72 700 Td (Here) Tj ET EMC",
+    );
+    let first = pdf.next();
+    let page = first - 1;
+    pdf = pdf
+        .catalog(&format!(
+            "/MarkInfo << /Marked true >> /StructTreeRoot {first} 0 R"
+        ))
+        .object(format!("<< /Type /StructTreeRoot /K {} 0 R >>", first + 1));
+    for level in 1..DEPTH {
+        pdf = pdf.object(format!(
+            "<< /Type /StructElem /S /Sect /Pg {page} 0 R /K {} 0 R >>",
+            first + level + 1
+        ));
+    }
+    let pdf = pdf
+        .object(format!("<< /Type /StructElem /S /P /Pg {page} 0 R /K 0 >>"))
+        .build();
+
+    let start = std::time::Instant::now();
+    let result = decode(pdf);
+    let here = |p: &Primitive| p.text_content() == Some("Here");
+    assert!(result.primitives.iter().any(here));
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
 }
 
 #[test]

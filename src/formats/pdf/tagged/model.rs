@@ -1,7 +1,6 @@
 use std::collections::HashMap;
 
 use pdf_oxide::extractors::text::ArtifactType;
-use pdf_oxide::structure::StructType;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::model::{GeometryProvenance, SemanticHint, ValueOrigin};
@@ -11,7 +10,6 @@ use super::super::types::TextSpan;
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TaggedPdfContext {
     pub(super) page_contexts: HashMap<u32, TaggedPageContext>,
-    pub(super) semantic_nodes: Vec<TaggedSemanticNode>,
     pub(super) use_structure_reading_order: bool,
 }
 
@@ -23,93 +21,6 @@ impl TaggedPdfContext {
     pub fn use_structure_reading_order(&self) -> bool {
         self.use_structure_reading_order
     }
-
-    pub(crate) fn semantic_node_count(&self) -> usize {
-        self.semantic_nodes.len()
-    }
-
-    pub(super) fn semantic_graph_stats(&self) -> (usize, usize) {
-        let mut node_count = 0usize;
-        let mut object_ref_count = 0usize;
-        let mut page_local_node_count = 0usize;
-        let mut page_binding_count = 0usize;
-        let mut mcid_binding_count = 0usize;
-        let mut child_edge_count = 0usize;
-        let mut parented_node_count = 0usize;
-        let mut explicit_page_node_count = 0usize;
-        let mut hinted_node_count = 0usize;
-        let mut language_annotated_node_count = 0usize;
-        let mut alt_text_node_count = 0usize;
-        let mut expansion_node_count = 0usize;
-        let mut actual_text_node_count = 0usize;
-        let mut custom_role_node_count = 0usize;
-        let mut section_like_node_count = 0usize;
-
-        for node in &self.semantic_nodes {
-            node_count += 1;
-            object_ref_count += node.object_refs.len();
-            page_binding_count += node.pages.len();
-            mcid_binding_count += node.mcids_by_page.values().map(Vec::len).sum::<usize>();
-            child_edge_count += node.children.len();
-            if node.parent.is_some() {
-                parented_node_count += 1;
-            }
-            if node.page.is_some() {
-                explicit_page_node_count += 1;
-            }
-            if !node.hints.is_empty() {
-                hinted_node_count += 1;
-            }
-            if node.lang.is_some() || node.lang_origin.is_some() {
-                language_annotated_node_count += 1;
-            }
-            if node.alt_text.is_some() {
-                alt_text_node_count += 1;
-            }
-            if node.expansion_text.is_some() {
-                expansion_node_count += 1;
-            }
-            if node.actual_text.is_some() {
-                actual_text_node_count += 1;
-            }
-            if node.source_role.is_some() {
-                custom_role_node_count += 1;
-            }
-            if matches!(
-                node.struct_type,
-                StructType::Part | StructType::Art | StructType::Sect | StructType::Div
-            ) {
-                section_like_node_count += 1;
-            }
-            debug_assert_eq!(node.id.0, node_count - 1);
-        }
-
-        for page_ctx in self.page_contexts.values() {
-            page_local_node_count += page_ctx.semantic_node_ids.len();
-        }
-
-        let _ = (
-            page_local_node_count,
-            page_binding_count,
-            mcid_binding_count,
-            child_edge_count,
-            parented_node_count,
-            explicit_page_node_count,
-            hinted_node_count,
-            language_annotated_node_count,
-            alt_text_node_count,
-            expansion_node_count,
-            actual_text_node_count,
-            custom_role_node_count,
-            section_like_node_count,
-        );
-
-        (node_count, object_ref_count)
-    }
-
-    pub(super) fn semantic_node_count_for_debug(&self) -> usize {
-        self.semantic_node_count()
-    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -117,7 +28,6 @@ pub(crate) struct TaggedPageContext {
     pub(super) reading_items: Vec<TaggedReadingItem>,
     pub(super) metadata_by_mcid: HashMap<u32, TaggedContentMetadata>,
     pub(super) alt_text_by_mcid: HashMap<u32, Vec<String>>,
-    pub(super) semantic_node_ids: Vec<TaggedNodeId>,
 }
 
 impl TaggedPageContext {
@@ -141,8 +51,12 @@ impl TaggedPageContext {
     }
 
     pub(super) fn add_alt_text_candidate(&mut self, mcid: u32, alt_text: &str) {
+        /// Two are already ambiguous.
+        const MAX_CANDIDATES: usize = 8;
         let candidates = self.alt_text_by_mcid.entry(mcid).or_default();
-        if !candidates.iter().any(|candidate| candidate == alt_text) {
+        if candidates.len() < MAX_CANDIDATES
+            && !candidates.iter().any(|candidate| candidate == alt_text)
+        {
             candidates.push(alt_text.to_string());
         }
     }
@@ -169,34 +83,6 @@ impl TaggedPageContext {
             Some(candidates) => ImageAltTextResolution::Ambiguous(candidates.clone()),
         }
     }
-
-    pub(super) fn register_semantic_node(&mut self, node_id: TaggedNodeId) {
-        if !self.semantic_node_ids.contains(&node_id) {
-            self.semantic_node_ids.push(node_id);
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct TaggedNodeId(pub(super) usize);
-
-#[derive(Debug, Clone)]
-pub(crate) struct TaggedSemanticNode {
-    pub(super) id: TaggedNodeId,
-    pub(super) parent: Option<TaggedNodeId>,
-    pub(super) struct_type: StructType,
-    pub(super) source_role: Option<String>,
-    pub(super) page: Option<u32>,
-    pub(super) pages: Vec<u32>,
-    pub(super) mcids_by_page: HashMap<u32, Vec<u32>>,
-    pub(super) object_refs: Vec<(u32, u16)>,
-    pub(super) hints: Vec<SemanticHint>,
-    pub(super) lang: Option<String>,
-    pub(super) lang_origin: Option<ValueOrigin>,
-    pub(super) alt_text: Option<String>,
-    pub(super) expansion_text: Option<String>,
-    pub(super) actual_text: Option<String>,
-    pub(super) children: Vec<TaggedNodeId>,
 }
 
 #[derive(Debug, Clone)]
@@ -354,6 +240,8 @@ pub(crate) struct ListContext {
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TraversalState {
+    /// Position of the next element in the outline.
+    pub(super) next_node: usize,
     pub(super) block_stack: Vec<BlockSemantic>,
     pub(super) table_stack: Vec<TableState>,
     pub(super) table_count: u32,

@@ -69,9 +69,6 @@ pub(crate) fn load_tagged_pdf_context(
     }
 
     let (context, summary) = build_tagged_pdf_context(&struct_tree, true);
-    let (semantic_node_count, object_ref_count) = context.semantic_graph_stats();
-    debug_assert_eq!(semantic_node_count, context.semantic_node_count_for_debug());
-    debug_assert_eq!(object_ref_count as u32, summary.object_ref_count);
 
     if summary.alt_text_without_mcid > 0 {
         warnings.push(Warning {
@@ -107,7 +104,7 @@ pub(crate) fn load_tagged_pdf_context(
         warnings.push(Warning {
             kind: WarningKind::PartialExtraction,
             message: format!(
-                "Tagged PDF contains {} structure-tree ObjectRef entries; captured in the semantic graph but not yet anchored to emitted primitives",
+                "Tagged PDF contains {} structure-tree ObjectRef entries; not anchored to emitted primitives",
                 summary.object_ref_count
             ),
             page: None,

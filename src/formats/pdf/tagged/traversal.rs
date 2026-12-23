@@ -1,4 +1,5 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 
 use pdf_oxide::structure::{StructChild, StructElem, StructTreeRoot, StructType};
 
@@ -22,18 +23,17 @@ pub(super) fn build_tagged_pdf_context(
     use_structure_reading_order: bool,
 ) -> (TaggedPdfContext, TaggedSupportSummary) {
     let mut page_contexts = HashMap::new();
-    let mut semantic_nodes = Vec::new();
+    let outline = Outline::new(&struct_tree.root_elements);
     let mut state = TraversalState::default();
     let mut summary = TaggedSupportSummary::default();
 
     for root in &struct_tree.root_elements {
         traverse_structure_element(
             root,
+            &outline,
             &mut state,
             None,
-            None,
             &mut page_contexts,
-            &mut semantic_nodes,
             &mut summary,
         );
     }
@@ -41,7 +41,6 @@ pub(super) fn build_tagged_pdf_context(
     (
         TaggedPdfContext {
             page_contexts,
-            semantic_nodes,
             use_structure_reading_order,
         },
         summary,
@@ -50,13 +49,16 @@ pub(super) fn build_tagged_pdf_context(
 
 fn traverse_structure_element(
     elem: &StructElem,
+    outline: &Outline,
     state: &mut TraversalState,
     inherited_lang: Option<String>,
-    parent_node_id: Option<TaggedNodeId>,
     page_contexts: &mut HashMap<u32, TaggedPageContext>,
-    semantic_nodes: &mut Vec<TaggedSemanticNode>,
     summary: &mut TaggedSupportSummary,
-) -> TaggedNodeId {
+) {
+    let node = &outline.nodes[state.next_node];
+    state.next_node += 1;
+    let contents = &outline.contents[node.contents.clone()];
+
     let pushed_block = block_semantic_for(&elem.struct_type);
     if let Some(block) = pushed_block {
         state.block_stack.push(block);
@@ -124,90 +126,68 @@ fn traverse_structure_element(
     let image_alt_text = image_alt_text_for(elem);
     let actual_text = normalize_text_value(elem.actual_text.as_deref());
     let expansion_text = normalize_text_value(elem.expansion.as_deref());
-    let descendant_mcids_by_page = collect_descendant_mcids_by_page(elem);
     let metadata = content_metadata_for(
         state,
         current_lang.clone(),
         expansion_text.clone(),
         elem.source_role.as_deref(),
     );
-    let node_pages = semantic_node_pages(elem.page, &descendant_mcids_by_page);
-    let node_id = TaggedNodeId(semantic_nodes.len());
-    semantic_nodes.push(TaggedSemanticNode {
-        id: node_id,
-        parent: parent_node_id,
-        struct_type: elem.struct_type.clone(),
-        source_role: elem.source_role.clone(),
-        page: elem.page,
-        pages: node_pages.clone(),
-        mcids_by_page: descendant_mcids_by_page.clone(),
-        object_refs: Vec::new(),
-        hints: metadata.hints.clone(),
-        lang: metadata.lang.clone(),
-        lang_origin: metadata.lang_origin,
-        alt_text: image_alt_text.clone(),
-        expansion_text: expansion_text.clone(),
-        actual_text: actual_text.clone(),
-        children: Vec::new(),
-    });
-    register_node_pages(page_contexts, node_id, &node_pages);
-    if let Some(parent_node_id) = parent_node_id {
-        semantic_nodes[parent_node_id.0].children.push(node_id);
-    }
     if let Some(start_hint) = section_start_hint_for(elem) {
         push_page_scoped_reading_item(
             page_contexts,
-            &node_pages,
+            node.first_page,
             TaggedReadingItem::StructuralStart { hint: start_hint },
-            true,
         );
     }
 
     if expansion_text.is_some()
         && image_alt_text.is_none()
         && actual_text.is_none()
-        && descendant_mcids_by_page.is_empty()
+        && contents.is_empty()
     {
         summary.expansion_without_mcid += 1;
     }
 
     if let Some(alt_text) = image_alt_text {
-        if descendant_mcids_by_page.is_empty() {
+        if contents.is_empty() {
             summary.alt_text_without_mcid += 1;
             if expansion_text.is_some() {
                 summary.expansion_without_mcid += 1;
             }
         } else {
-            for (page, mcids) in &descendant_mcids_by_page {
-                let page_ctx = page_contexts.entry(*page).or_default();
-                for mcid in mcids {
-                    page_ctx.add_alt_text_candidate(*mcid, &alt_text);
-                }
+            for (page, mcid) in contents {
+                page_contexts
+                    .entry(*page)
+                    .or_default()
+                    .add_alt_text_candidate(*mcid, &alt_text);
             }
         }
     }
 
     if let Some(actual_text) = actual_text.as_ref() {
-        if descendant_mcids_by_page.is_empty() {
+        if contents.is_empty() {
             summary.actual_text_without_mcid += 1;
             if expansion_text.is_some() {
                 summary.expansion_without_mcid += 1;
             }
         } else {
-            for (page, mcids) in &descendant_mcids_by_page {
-                let page_ctx = page_contexts.entry(*page).or_default();
-                for mcid in mcids {
+            for (page, mcids) in by_page(contents) {
+                let page_ctx = page_contexts.entry(page).or_default();
+                for mcid in &mcids {
                     page_ctx.merge_metadata(*mcid, &metadata);
                 }
                 page_ctx.push_reading_item(TaggedReadingItem::ActualText {
                     text: actual_text.clone(),
-                    mcids: mcids.clone(),
+                    mcids,
                     metadata: metadata.clone(),
                 });
             }
         }
     }
-    if actual_text.is_none() {
+    if actual_text.is_some() {
+        // It stands for everything below.
+        state.next_node = node.next;
+    } else {
         for child in &elem.children {
             match child {
                 StructChild::MarkedContentRef { mcid, page, .. } => {
@@ -221,20 +201,14 @@ fn traverse_structure_element(
                 StructChild::StructElem(child_elem) => {
                     traverse_structure_element(
                         child_elem,
+                        outline,
                         state,
                         current_lang.clone(),
-                        Some(node_id),
                         page_contexts,
-                        semantic_nodes,
                         summary,
                     );
                 }
-                StructChild::ObjectRef(object_num, generation) => {
-                    semantic_nodes[node_id.0]
-                        .object_refs
-                        .push((*object_num, *generation));
-                    summary.object_ref_count += 1;
-                }
+                StructChild::ObjectRef(..) => summary.object_ref_count += 1,
             }
         }
     }
@@ -242,52 +216,20 @@ fn traverse_structure_element(
     if let Some(end_hint) = section_end_hint_for(elem) {
         push_page_scoped_reading_item(
             page_contexts,
-            &node_pages,
+            node.last_page,
             TaggedReadingItem::StructuralEnd { hint: end_hint },
-            false,
         );
     }
 
     unwind_traversal_state(elem, state, unwind_state);
-    node_id
-}
-
-fn semantic_node_pages(elem_page: Option<u32>, mcids_by_page: &HashMap<u32, Vec<u32>>) -> Vec<u32> {
-    let mut pages: Vec<u32> = mcids_by_page.keys().copied().collect();
-    if let Some(page) = elem_page {
-        pages.push(page);
-    }
-    pages.sort_unstable();
-    pages.dedup();
-    pages
-}
-
-fn register_node_pages(
-    page_contexts: &mut HashMap<u32, TaggedPageContext>,
-    node_id: TaggedNodeId,
-    pages: &[u32],
-) {
-    for page in pages {
-        page_contexts
-            .entry(*page)
-            .or_default()
-            .register_semantic_node(node_id);
-    }
 }
 
 fn push_page_scoped_reading_item(
     page_contexts: &mut HashMap<u32, TaggedPageContext>,
-    pages: &[u32],
+    page: Option<u32>,
     item: TaggedReadingItem,
-    first_page_only: bool,
 ) {
-    let target_page = if first_page_only {
-        pages.first().copied()
-    } else {
-        pages.last().copied()
-    };
-
-    if let Some(page) = target_page {
+    if let Some(page) = page {
         page_contexts
             .entry(page)
             .or_default()
@@ -331,29 +273,74 @@ fn unwind_traversal_state(
     }
 }
 
-fn collect_descendant_mcids_by_page(elem: &StructElem) -> HashMap<u32, Vec<u32>> {
-    let mut by_page = HashMap::new();
-    collect_descendant_mcids_by_page_recursive(elem, &mut by_page);
-    for mcids in by_page.values_mut() {
-        let mut seen = HashSet::new();
-        mcids.retain(|mcid| seen.insert(*mcid));
-    }
-    by_page
+/// What each element holds, itself and below, gathered in one pass: asking
+/// again at each level would cost the square of the depth.
+#[derive(Default)]
+struct Outline {
+    /// Elements, in the order they are traversed.
+    nodes: Vec<OutlineNode>,
+    /// Page and identifier of the marked contents, in reading order.
+    contents: Vec<(u32, u32)>,
 }
 
-fn collect_descendant_mcids_by_page_recursive(
-    elem: &StructElem,
-    by_page: &mut HashMap<u32, Vec<u32>>,
-) {
-    for child in &elem.children {
-        match child {
-            StructChild::MarkedContentRef { mcid, page, .. } => {
-                by_page.entry(*page).or_default().push(*mcid);
-            }
-            StructChild::StructElem(child_elem) => {
-                collect_descendant_mcids_by_page_recursive(child_elem, by_page);
-            }
-            StructChild::ObjectRef(_, _) => {}
+struct OutlineNode {
+    contents: Range<usize>,
+    /// Position after the last element below this one.
+    next: usize,
+    first_page: Option<u32>,
+    last_page: Option<u32>,
+}
+
+impl Outline {
+    fn new(roots: &[StructElem]) -> Self {
+        let mut outline = Self::default();
+        for root in roots {
+            outline.add(root);
+        }
+        outline
+    }
+
+    /// Returns the first and last pages of the element.
+    fn add(&mut self, elem: &StructElem) -> (Option<u32>, Option<u32>) {
+        let index = self.nodes.len();
+        let start = self.contents.len();
+        let (mut first_page, mut last_page) = (elem.page, elem.page);
+        self.nodes.push(OutlineNode {
+            contents: start..start,
+            next: index,
+            first_page,
+            last_page,
+        });
+        for child in &elem.children {
+            let (first, last) = match child {
+                StructChild::MarkedContentRef { mcid, page, .. } => {
+                    self.contents.push((*page, *mcid));
+                    (Some(*page), Some(*page))
+                }
+                StructChild::StructElem(child) => self.add(child),
+                StructChild::ObjectRef(..) => continue,
+            };
+            first_page = first_page.into_iter().chain(first).min();
+            last_page = last_page.max(last);
+        }
+        self.nodes[index] = OutlineNode {
+            contents: start..self.contents.len(),
+            next: self.nodes.len(),
+            first_page,
+            last_page,
+        };
+        (first_page, last_page)
+    }
+}
+
+/// Group contents by page, each once.
+fn by_page(contents: &[(u32, u32)]) -> BTreeMap<u32, Vec<u32>> {
+    let mut seen = HashSet::new();
+    let mut pages: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for &(page, mcid) in contents {
+        if seen.insert((page, mcid)) {
+            pages.entry(page).or_default().push(mcid);
         }
     }
+    pages
 }
