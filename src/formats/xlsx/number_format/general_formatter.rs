@@ -33,12 +33,57 @@
 //!
 //! # Relationship to the degradation contract
 //!
-//! Pure formatter — no warnings raised. The caller (today the
-//! [`super::format_value`] scaffold; eventually the emit pass in #46)
-//! decides whether to flag the General path with a telemetry warning;
-//! this module just hands back a string.
+//! [`format_general`] is what a value degrades to when its format cannot be
+//! honoured; the caller attaches the warning. Values that are General by
+//! design keep all their digits, see [`format_general_exact`].
 
 use std::fmt::Write as _;
+
+use super::decimal::Decimal;
+
+/// Up to this magnitude every whole number is stored exactly.
+const MAX_EXACT_INTEGER: f64 = 9_007_199_254_740_992.0;
+
+/// Render a value under a General section with all the digits Excel stores.
+///
+/// Excel cuts General at 11 characters because of the column width, which
+/// would turn a 12-digit identifier into `1.23457E+11`.
+pub(super) fn format_general_exact(value: f64) -> String {
+    if !value.is_finite() {
+        return format_general(value);
+    }
+    let decimal = Decimal::new(value);
+    let sign = if value < 0.0 { "-" } else { "" };
+    let text = decimal.to_plain_string();
+    if decimal.is_zero() || (1e-4..=MAX_EXACT_INTEGER).contains(&value.abs()) {
+        return format!("{sign}{text}");
+    }
+    let exponent = decimal.exponent();
+    let mut mantissa = decimal;
+    mantissa.shift(-exponent);
+    let exponent_sign = if exponent < 0 { '-' } else { '+' };
+    format!(
+        "{sign}{}E{exponent_sign}{:02}",
+        mantissa.to_plain_string(),
+        exponent.unsigned_abs()
+    )
+}
+
+/// Clean up the stored text of a number that has no display format.
+///
+/// Files hold the shortest text that reads back as the same double, so `1.1`
+/// may be stored as `1.1000000000000001`. A whole number is left as written:
+/// it may be an identifier longer than a double can hold.
+pub(crate) fn format_unstyled_number(text: &str) -> String {
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    if digits.bytes().all(|b| b.is_ascii_digit()) {
+        return text.to_string();
+    }
+    match text.parse::<f64>() {
+        Ok(value) if value.is_finite() => format_general_exact(value),
+        _ => text.to_string(),
+    }
+}
 
 /// Render a value against Excel's "General" format.
 ///
@@ -166,6 +211,32 @@ mod tests {
     #[test]
     fn ten_digit_integer_renders_as_integer() {
         assert_eq!(format_general(1_234_567_890.0), "1234567890");
+    }
+
+    #[test]
+    fn unstyled_numbers_lose_binary_noise_but_no_digit() {
+        let cases: &[(&str, &str)] = &[
+            ("1.1000000000000001", "1.1"),
+            ("0.30000000000000004", "0.3"),
+            ("19.989999999999998", "19.99"),
+            ("-19.989999999999998", "-19.99"),
+            ("1.0000000000000001E-5", "1E-05"),
+            ("0.12345678901234501", "0.123456789012345"),
+            ("1.23456789012E+11", "123456789012"),
+            ("1.2345678901234568E+17", "1.2345678901234568E+17"),
+            ("1E+300", "1E+300"),
+            // Stored as whole numbers: untouched, whatever a double can hold.
+            ("0", "0"),
+            ("007", "007"),
+            ("4012888888881881", "4012888888881881"),
+            ("-12345678901234567890", "-12345678901234567890"),
+            ("", ""),
+            ("n/a", "n/a"),
+            ("1E+999", "1E+999"),
+        ];
+        for &(text, expected) in cases {
+            assert_eq!(format_unstyled_number(text), expected, "{text}");
+        }
     }
 
     // --- Fixed-point with trim ---------------------------------------------

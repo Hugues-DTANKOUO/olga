@@ -6,7 +6,8 @@ use crate::formats::package::decode_xml;
 use crate::formats::xml_utils::{attr_value, local_name, resolve_general_ref};
 
 use super::super::number_format::{
-    CellNumberFormat, FormatOptions, format_value, push_format_warnings_into,
+    CellNumberFormat, FormatOptions, format_unstyled_number, format_value, is_general_code,
+    push_format_warnings_into,
 };
 use super::super::rich_text::RichText;
 use super::super::types::SheetNativeMetadata;
@@ -305,58 +306,36 @@ pub(super) fn read_raw_cell_content(
         Some("inlineStr") => inline_text.take(),
         Some("str") | Some("d") => value_text,
         None | Some("n") => {
-            // Apply the cell's display format (style-driven) to the raw
-            // numeric value through the POI-aligned `format_value`
-            // engine. Two short-circuits keep the path strictly
-            // non-regressive for unstyled / text-styled cells:
-            //
-            // * The classifier returns `Default` for cells with no
-            //   styled format (no `s=` attribute, or style index
-            //   resolves to numFmtId `0`/General) — we keep the raw
-            //   textual numeric, same as before the format-preservation
-            //   path landed.
-            // * The classifier returns `Text` for numFmtId `49` (`@`):
-            //   POI's text formatter on a numeric value would render
-            //   via General, but the raw stored text (e.g. `"5"` for
-            //   the integer 5) is what the user typed and what
-            //   downstream consumers expect. Keep the raw text.
-            //
-            // For everything else (Date / Percent / Currency / Number,
-            // plus the grammar the classifier collapses to `Default`
-            // like scientific, literal suffix, and custom sign-bearing
-            // sections), we resolve the raw format code from the style
-            // profile and dispatch through `format_value`. Any
-            // degradation surfaced on the returned `FormattedValue` is
-            // bridged into the sheet-pipeline's `Warning` channel so
-            // telemetry can count it by kind.
-            let classification = raw_ctx.style_profile.format_for_style(style_idx);
-            match classification {
-                CellNumberFormat::Default | CellNumberFormat::Text => value_text,
-                _ => match value_text.parse::<f64>().ok() {
-                    Some(value) => {
-                        let format_code = raw_ctx
-                            .style_profile
-                            .format_code_for_style(style_idx)
-                            .unwrap_or("");
-                        let opts = FormatOptions {
-                            date_1904: raw_ctx.date_1904,
-                        };
-                        let fv = format_value(value, format_code, &opts);
-                        push_format_warnings_into(&fv, Some(raw_ctx.page), raw_ctx.warnings);
-                        fv.text
-                    }
-                    None => {
-                        raw_ctx.warnings.push(Warning {
-                            kind: WarningKind::MalformedContent,
-                            message: format!(
-                                "Styled numeric cell in sheet '{}' carried non-numeric value '{}'",
-                                sheet_name, value_text
-                            ),
-                            page: Some(raw_ctx.page),
-                        });
-                        value_text
-                    }
-                },
+            let style = raw_ctx.style_profile;
+            let format_code = style
+                .format_code_for_style(style_idx)
+                .filter(|code| !is_general_code(code));
+            match (format_code, value_text.parse::<f64>()) {
+                _ if value_text.is_empty()
+                    || style.format_for_style(style_idx) == CellNumberFormat::Text =>
+                {
+                    value_text
+                }
+                (None, _) => format_unstyled_number(&value_text),
+                (Some(format_code), Ok(value)) if value.is_finite() => {
+                    let opts = FormatOptions {
+                        date_1904: raw_ctx.date_1904,
+                    };
+                    let fv = format_value(value, format_code, &opts);
+                    push_format_warnings_into(&fv, Some(raw_ctx.page), raw_ctx.warnings);
+                    fv.text
+                }
+                _ => {
+                    raw_ctx.warnings.push(Warning {
+                        kind: WarningKind::MalformedContent,
+                        message: format!(
+                            "Styled numeric cell in sheet '{}' carried non-numeric value '{}'",
+                            sheet_name, value_text
+                        ),
+                        page: Some(raw_ctx.page),
+                    });
+                    value_text
+                }
             }
         }
         Some("b") => {

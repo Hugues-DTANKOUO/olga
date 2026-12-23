@@ -1,111 +1,48 @@
-//! Section splitter + `CellFormatPart` parser for Excel number formats.
+//! Splits a format code into its sections and tells what each one is.
 //!
-//! The parsing strategy and section semantics are informed by Apache POI's
-//! `CellFormatPart` (see ATTRIBUTION.md): POI is the most legible reference
-//! implementation of Excel's format grammar. Olga's Rust implementation is
-//! independent and adapted to our primitive model.
+//! A code holds up to four sections separated by `;`, for positive, negative,
+//! zero and text values, or for whatever their conditions (`[>=100]`) say.
+//! Brackets are resolved here so that the formatters only see what is drawn:
+//! `[$€-40C]` becomes the literal `"€"`, elapsed-time markers (`[h]`) stay, and
+//! brackets without a textual effect (colours, bare locales) are dropped.
 //!
-//! # Why this lives in its own module
-//!
-//! Excel's number-format grammar is a mini-language with four layers:
-//!
-//!   1. **Section split.** A format code is up to four sections separated
-//!      by `;` — applied to positive / negative / zero / text values.
-//!      Separators inside `"..."` or `[...]` don't count.
-//!
-//!   2. **Prefix strip.** Each section may open with up to three
-//!      bracketed prefixes in any order: a condition (`[>=100]`), a
-//!      colour (`[Red]`, `[Color 12]`), and a locale / currency
-//!      (`[$-409]`, `[$$-409]`). After consuming them the body remains.
-//!
-//!   3. **Kind detection.** The body is classified as Date, Elapsed,
-//!      Text, or Number. Elapsed (`[h]`, `[m]`, `[s]`) is its own kind
-//!      because it consumes a date-serial numerically, not calendrically.
-//!
-//!   4. **`hasSign()`.** If a non-positive section contains a literal
-//!      `-`, `(`, or `)` *outside quotes*, the caller pre-negates the
-//!      value (passes `abs(value)` to the body formatter). Without this,
-//!      the engine emits its own minus *and* the section's literal `-`
-//!      for a double sign (the `-+1bps` defect on watchlist.xlsx); the
-//!      same rule is applied by POI's formatter.
-//!
-//! Keeping the section semantics tight at this layer means each future
-//! formatter (`CellNumberFormatter`, `CellDateFormatter`, etc.) receives
-//! a body that is already signed-correct, prefix-stripped, and kind-tagged
-//! — so the formatters themselves stay focused on body-specific grammar.
+//! The section semantics follow Apache POI's `CellFormatPart` and LibreOffice's
+//! sign rule (see ATTRIBUTION.md).
 
 use super::contract::{FormatWarning, FormatWarningKind};
 
-/// A single `;`-delimited section after POI-style decomposition.
-///
-/// The `body` is what the per-kind formatter consumes: bracket prefixes
-/// have been stripped, sign handling is described by `has_sign`, and
-/// kind classification is complete.
+/// Excel refuses longer codes, and nothing downstream has to size a buffer
+/// from an unbounded run of placeholders.
+const MAX_CODE_LENGTH: usize = 255;
+
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct FormatSection {
-    /// Verbatim section body with bracket prefixes removed. `mm/dd/yyyy`
-    /// or `+0"bps"`, not `[Red]+0"bps"`.
+    /// What the formatter of `kind` renders.
     pub(super) body: String,
 
-    /// Condition like `[>=100]` that gates which values this section
-    /// applies to. POI treats unconditioned sections as falling through
-    /// in positional order.
     pub(super) condition: Option<Condition>,
 
-    /// Excel colour code (`[Red]`, `[Blue]`, `[Color 12]`). Stored as
-    /// a lowercase token — we don't emit styling, but downstream
-    /// consumers may want to preserve it.
-    pub(super) color: Option<String>,
-
-    /// Numeric locale hint from a `[$-XXX]` or `[$SYMBOL-XXX]` prefix.
-    /// The hex locale id is stored as a string so later stages can
-    /// decide locale-sensitive rules (month names, grouping separator).
-    pub(super) locale: Option<String>,
-
-    /// Currency glyph from a `[$SYMBOL-XXX]` prefix (`$`, `€`, …).
-    /// Distinct from a quoted `"$"` literal because the locale context
-    /// differs; POI keeps the same split.
-    pub(super) currency_symbol: Option<String>,
-
-    /// Kind of body — drives which formatter picks this section up.
     pub(super) kind: SectionKind,
 
-    /// POI's `hasSign()` — true iff the body (outside quotes/escapes)
-    /// contains a literal `-`, `(`, or `)`. If set, the engine MUST
-    /// pre-negate the value (pass `abs(value)` to the body formatter)
-    /// and MUST NOT prepend its own minus sign. This is what eliminates
-    /// the `-+1bps` / `(-$5.00)` double-sign defects.
+    /// The body draws the minus of negative values itself, as `(0.00)` or
+    /// `-0.00` in a negative section; prepending one would double it.
     pub(super) has_sign: bool,
 }
 
-/// Kind of a section body, POI-aligned.
-///
-/// `General` is separate from `Number` because POI's
-/// `CellGeneralFormatter` has its own rules (up to 11 significant
-/// digits, auto-switch to scientific beyond ±1e16) that differ from
-/// the `0`/`#`/`?` placeholder machinery in `CellNumberFormatter`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SectionKind {
-    /// Explicit `General` keyword.
+    /// The `General` keyword, possibly among literals, or an empty body.
     General,
-    /// `0`/`#`/`?`-driven number, possibly with `E+/E-`, `%`, decimals,
-    /// grouping commas, literals.
+    /// `0`/`#`/`?` placeholders, or literals only.
     Number,
-    /// Calendrical date/time tokens (`y`, `m`, `d`, `h`, `s`, `am/pm`).
+    /// Calendar tokens (`y`, `m`, `d`, `h`, `s`, `am/pm`).
     Date,
-    /// Elapsed-time markers (`[h]`, `[m]`, `[s]`) — duration, not
-    /// calendar. Stays in Elapsed even if calendrical tokens coexist.
+    /// A duration: `[h]`, `[m]` or `[s]`.
     Elapsed,
-    /// `@` placeholder — echo the original text verbatim.
+    /// `@`.
     Text,
 }
 
-/// Conditional predicate gating a section.
-///
-/// Matches POI's six comparators on a single decimal literal. The
-/// value side is always an `f64` because Excel stores everything as
-/// a double — conditions against the raw number, not the rendered
-/// string.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) enum Condition {
     LessThan(f64),
@@ -117,8 +54,6 @@ pub(super) enum Condition {
 }
 
 impl Condition {
-    /// Evaluate the condition against a numeric value.
-    #[allow(dead_code)] // consumed by select_section in a follow-up wiring pass
     pub(super) fn matches(&self, value: f64) -> bool {
         match *self {
             Condition::LessThan(t) => value < t,
@@ -129,491 +64,231 @@ impl Condition {
             Condition::GreaterThan(t) => value > t,
         }
     }
+
+    fn is_negative_only(&self) -> bool {
+        match *self {
+            Condition::LessThan(t) => t <= 0.0,
+            Condition::LessOrEqual(t) | Condition::Equal(t) => t < 0.0,
+            _ => false,
+        }
+    }
+
+    fn takes_all_but_negatives(&self) -> bool {
+        match *self {
+            Condition::GreaterOrEqual(t) => t <= 0.0,
+            Condition::GreaterThan(t) => t < 0.0,
+            _ => false,
+        }
+    }
 }
 
-/// Parsed form of a full format code: ordered list of sections.
-///
-/// Length is between 1 and 4; the splitter drops empty trailing
-/// sections but keeps empty *leading* sections (`;;;@` has three empty
-/// sections followed by a text section — Excel uses this to hide
-/// numeric cells).
+/// The sections of a format code, at least one.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct ParsedFormat {
     pub(super) sections: Vec<FormatSection>,
 }
 
-/// Split a format code into sections and parse each one.
+/// Split a format code into sections.
 ///
-/// Errors only on syntactically broken codes (unterminated literal,
-/// unterminated bracket). Every other failure yields a best-effort
-/// parse — the degradation contract deliberately prefers fallback
-/// plus warning over refusal.
-#[allow(dead_code)] // wired into format_value by #40/#41/#42
+/// Fails on an unterminated bracket and on a code Excel would refuse for its
+/// length.
 pub(super) fn split_format(code: &str) -> Result<ParsedFormat, FormatWarning> {
-    let raw_sections = split_sections(code)?;
-    let mut sections = Vec::with_capacity(raw_sections.len());
-    for raw in raw_sections {
-        sections.push(parse_part(&raw)?);
+    if code.chars().count() > MAX_CODE_LENGTH {
+        return Err(FormatWarning::new(
+            FormatWarningKind::UnhandledNumberFormat,
+            code.chars().take(64).collect::<String>(),
+            String::new(),
+            format!("format code is longer than {MAX_CODE_LENGTH} characters"),
+        ));
+    }
+
+    let mut sections = Vec::with_capacity(4);
+    let mut current = SectionBuilder::default();
+    let mut chars = code.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            ';' => sections.push(std::mem::take(&mut current).finish()),
+            '"' => {
+                // An unterminated quote runs to the end; the formatters treat
+                // it as a literal.
+                let rest = chars.as_str();
+                let end = rest.find('"').map_or(rest.len(), |i| i + 1);
+                let (literal, rest) = rest.split_at(end);
+                current.push_inert('"', literal);
+                chars = rest.chars();
+            }
+            '\\' | '_' | '*' => {
+                let rest = chars.as_str();
+                let length = rest.chars().next().map_or(0, char::len_utf8);
+                let (argument, rest) = rest.split_at(length);
+                current.escapes_sign |= c == '\\' && matches!(argument, "-" | "(" | ")");
+                current.push_inert(c, argument);
+                chars = rest.chars();
+            }
+            '[' => {
+                let Some((content, rest)) = split_bracket(chars.as_str()) else {
+                    return Err(FormatWarning::new(
+                        FormatWarningKind::MalformedFormatCode,
+                        code,
+                        String::new(),
+                        "unterminated bracket in format code",
+                    ));
+                };
+                current.push_bracket(content);
+                chars = rest.chars();
+            }
+            ' ' if current.body.is_empty() => {}
+            _ => current.push_active(c),
+        }
+    }
+    sections.push(current.finish());
+
+    for idx in 0..sections.len() {
+        sections[idx].has_sign &= is_negative_section(&sections, idx);
     }
     Ok(ParsedFormat { sections })
 }
 
-/// Choose the section that applies to a given value, POI `selectFormat`
-/// semantics.
-///
-/// Rules:
-///
-/// * If any section has a condition, the first section whose condition
-///   matches wins. POI evaluates conditions in position order.
-/// * Otherwise, fall through by section count:
-///   * 1 section — always that one.
-///   * 2 sections — `pos+zero` then `neg`.
-///   * 3 sections — `pos` then `neg` then `zero`.
-///   * 4 sections — `pos` then `neg` then `zero` then `text` (text
-///     section is not selected for numeric values; caller handles that
-///     branch separately).
-///
-/// Returns the index into `parsed.sections`; callers use it to look up
-/// the `has_sign` flag and the body.
-#[allow(dead_code)] // wired into format_value by #40/#41/#42
-pub(super) fn select_section_index(parsed: &ParsedFormat, value: f64) -> usize {
-    let conditioned: Vec<(usize, &Condition)> = parsed
-        .sections
+/// Split at the `]` that closes a bracket whose `[` was consumed; a quoted `]`
+/// (`[$"€"-40C]`) does not count.
+fn split_bracket(rest: &str) -> Option<(&str, &str)> {
+    let mut in_quotes = false;
+    let end = rest.find(|c| {
+        in_quotes ^= c == '"';
+        c == ']' && !in_quotes
+    })?;
+    Some((&rest[..end], &rest[end + 1..]))
+}
+
+#[derive(Default)]
+struct SectionBuilder {
+    body: String,
+    /// The body in lowercase, with a NUL for everything that is not grammar:
+    /// quoted text, brackets, and the character after `\`, `_` or `*`.
+    grammar: String,
+    condition: Option<Condition>,
+    is_elapsed: bool,
+    escapes_sign: bool,
+}
+
+impl SectionBuilder {
+    fn push_active(&mut self, c: char) {
+        self.body.push(c);
+        self.grammar.push(c.to_ascii_lowercase());
+    }
+
+    fn push_inert(&mut self, marker: char, text: &str) {
+        self.body.push(marker);
+        self.body.push_str(text);
+        self.grammar.push('\0');
+    }
+
+    fn push_bracket(&mut self, content: &str) {
+        if let Some(currency) = content.strip_prefix('$') {
+            // `[$symbol-locale]`; the symbol is optional.
+            let symbol = currency.split('-').next().unwrap_or("").replace('"', "");
+            if !symbol.is_empty() {
+                self.push_inert('"', &format!("{symbol}\""));
+            }
+        } else if elapsed_marker(content).is_some() {
+            self.push_inert('[', &format!("{content}]"));
+            self.is_elapsed = true;
+        } else if let Some(condition) = parse_condition(content) {
+            self.condition = Some(condition);
+        }
+    }
+
+    fn finish(self) -> FormatSection {
+        FormatSection {
+            kind: self.kind(),
+            has_sign: self.escapes_sign || self.grammar.replace("e-", "").contains(['-', '(', ')']),
+            body: self.body,
+            condition: self.condition,
+        }
+    }
+
+    fn kind(&self) -> SectionKind {
+        let has = |tokens: &[char]| self.grammar.contains(tokens);
+        if self.is_elapsed {
+            SectionKind::Elapsed
+        } else if has(&['@']) {
+            SectionKind::Text
+        } else if self.body.trim().is_empty() || self.grammar.contains("general") {
+            SectionKind::General
+        } else if has(&['y', 'd', 'h', 's'])
+            || self.grammar.contains("am/pm")
+            || self.grammar.contains("a/p")
+            // On its own `m` is a month, but next to placeholders (`0m`) a unit.
+            || has(&['m']) && !has(&['0', '#', '?'])
+        {
+            SectionKind::Date
+        } else {
+            SectionKind::Number
+        }
+    }
+}
+
+/// The unit and width of an elapsed-time bracket: `hh` is `('h', 2)`.
+pub(super) fn elapsed_marker(content: &str) -> Option<(char, usize)> {
+    let unit = content.chars().next()?.to_ascii_lowercase();
+    let is_run = content.chars().all(|c| c.to_ascii_lowercase() == unit);
+    (is_run && matches!(unit, 'h' | 'm' | 's')).then_some((unit, content.len()))
+}
+
+fn parse_condition(content: &str) -> Option<Condition> {
+    type Constructor = fn(f64) -> Condition;
+    const OPERATORS: [(&str, Constructor); 6] = [
+        (">=", Condition::GreaterOrEqual),
+        ("<=", Condition::LessOrEqual),
+        ("<>", Condition::NotEqual),
+        (">", Condition::GreaterThan),
+        ("<", Condition::LessThan),
+        ("=", Condition::Equal),
+    ];
+    let content = content.trim();
+    let (threshold, constructor) = OPERATORS
         .iter()
-        .enumerate()
-        .filter_map(|(i, s)| s.condition.as_ref().map(|c| (i, c)))
-        .collect();
-    if !conditioned.is_empty() {
-        for (idx, cond) in &conditioned {
-            if cond.matches(value) {
-                return *idx;
-            }
-        }
-        // POI falls back to the last *unconditioned* section when no
-        // condition matches. If all are conditioned, POI picks the
-        // last section (matches the spec's "default" slot).
-        if let Some((idx, _)) = parsed
-            .sections
+        .find_map(|(operator, new)| Some((content.strip_prefix(operator)?, new)))?;
+    threshold.trim().parse().ok().map(constructor)
+}
+
+/// Whether a section only ever receives negative values. Elsewhere a literal
+/// `-` or `(` is text (`0.0\ \(\k\)`, `yyyy-mm-dd`) and says nothing of the
+/// sign.
+fn is_negative_section(sections: &[FormatSection], idx: usize) -> bool {
+    let mut conditions = sections.iter().filter_map(|s| s.condition);
+    match sections[idx].condition {
+        Some(condition) => condition.is_negative_only(),
+        None if sections.iter().all(|s| s.condition.is_none()) => idx == 1,
+        None => conditions.any(|c| c.takes_all_but_negatives()),
+    }
+}
+
+/// Index of the section that applies to a numeric value.
+///
+/// With conditions, the first that matches wins, then the last section without
+/// one that is not for text. Otherwise sections are positive, negative and zero, in that order; a
+/// missing zero section falls back to the positive one.
+pub(super) fn select_section_index(parsed: &ParsedFormat, value: f64) -> usize {
+    let sections = &parsed.sections;
+    if sections.iter().any(|s| s.condition.is_some()) {
+        return sections
             .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, s)| s.condition.is_none())
-        {
-            return idx;
-        }
-        return parsed.sections.len() - 1;
+            .position(|s| s.condition.is_some_and(|c| c.matches(value)))
+            .or_else(|| {
+                sections
+                    .iter()
+                    .rposition(|s| s.condition.is_none() && s.kind != SectionKind::Text)
+            })
+            .unwrap_or(sections.len() - 1);
     }
-
-    match parsed.sections.len() {
+    match sections.len() {
         0 | 1 => 0,
-        2 => {
-            if value < 0.0 {
-                1
-            } else {
-                0
-            }
-        }
-        _ => {
-            if value > 0.0 {
-                0
-            } else if value < 0.0 {
-                1
-            } else {
-                2
-            }
-        }
+        _ if value < 0.0 => 1,
+        2 => 0,
+        _ if value > 0.0 => 0,
+        _ => 2,
     }
-}
-
-// ---------------------------------------------------------------------------
-// Section splitter
-// ---------------------------------------------------------------------------
-
-/// Walk the format code and split on `;` at depth-0, honoring quoted
-/// runs, bracketed tokens, and backslash escapes.
-fn split_sections(code: &str) -> Result<Vec<String>, FormatWarning> {
-    let mut out = Vec::with_capacity(4);
-    let mut buf = String::new();
-    let mut chars = code.chars().peekable();
-    let mut in_quotes = false;
-    let mut bracket_depth = 0u32;
-
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => {
-                in_quotes = !in_quotes;
-                buf.push(c);
-            }
-            '\\' if !in_quotes => {
-                buf.push(c);
-                if let Some(next) = chars.next() {
-                    buf.push(next);
-                }
-            }
-            '[' if !in_quotes => {
-                bracket_depth = bracket_depth.saturating_add(1);
-                buf.push(c);
-            }
-            ']' if !in_quotes && bracket_depth > 0 => {
-                bracket_depth -= 1;
-                buf.push(c);
-            }
-            ';' if !in_quotes && bracket_depth == 0 => {
-                out.push(std::mem::take(&mut buf));
-            }
-            _ => buf.push(c),
-        }
-    }
-
-    // An unterminated `"` here used to be fatal, but hand-typed
-    // engineering formats like `# ?/8"` (the manifest.xlsx inch-mark
-    // suffix) rely on POI's lenient tokenization — the trailing
-    // unclosed `"` is treated as a literal char by the per-kind
-    // formatter. Falling through lets the flushed buffer reach the
-    // formatter, which handles the unterminated quote internally.
-    // Bracket handling stays strict because `[…]` is structural
-    // (conditions, colors, locales) and its failure modes aren't
-    // recoverable without guessing the intended prefix semantics.
-    if bracket_depth > 0 {
-        return Err(FormatWarning::new(
-            FormatWarningKind::MalformedFormatCode,
-            code,
-            String::new(),
-            "unterminated bracket in format code",
-        ));
-    }
-
-    // Flush the trailing buffer — including when it's empty, because
-    // empty leading sections matter (e.g. `;;;@`).
-    out.push(buf);
-    Ok(out)
-}
-
-// ---------------------------------------------------------------------------
-// Part parser — prefixes, body, kind, has_sign
-// ---------------------------------------------------------------------------
-
-fn parse_part(section: &str) -> Result<FormatSection, FormatWarning> {
-    let (prefixes, body) = split_prefixes(section)?;
-
-    let mut condition: Option<Condition> = None;
-    let mut color: Option<String> = None;
-    let mut locale: Option<String> = None;
-    let mut currency_symbol: Option<String> = None;
-
-    for prefix in prefixes {
-        // `$...` inside brackets — currency / locale.
-        if let Some(rest) = prefix.strip_prefix('$') {
-            let (sym, loc) = match rest.find('-') {
-                Some(dash) => (&rest[..dash], Some(&rest[dash + 1..])),
-                None => (rest, None),
-            };
-            if !sym.is_empty() {
-                currency_symbol = Some(sym.to_string());
-            }
-            if let Some(l) = loc
-                && !l.is_empty()
-            {
-                locale = Some(l.to_string());
-            }
-            continue;
-        }
-        // `-XXX` inside brackets — bare locale id.
-        if let Some(rest) = prefix.strip_prefix('-')
-            && rest.chars().all(|c| c.is_ascii_hexdigit())
-            && !rest.is_empty()
-        {
-            locale = Some(rest.to_string());
-            continue;
-        }
-        // Condition. `[>=100]`, `[<-5]`, `[=0]`, `[<>0]`, etc.
-        if let Some(parsed_cond) = try_parse_condition(&prefix) {
-            condition = Some(parsed_cond);
-            continue;
-        }
-        // Colour code — anything else that looks alphabetic.
-        //
-        // POI allows "Black", "Red", "Green", "White", "Blue",
-        // "Magenta", "Yellow", "Cyan", and "Color N" where N is 1-56.
-        // We don't enforce the whitelist; any remaining prefix is
-        // preserved for downstream inspection.
-        color = Some(prefix.to_ascii_lowercase());
-    }
-
-    let kind = classify_kind(&body);
-    let has_sign = body_has_sign(&body);
-
-    Ok(FormatSection {
-        body,
-        condition,
-        color,
-        locale,
-        currency_symbol,
-        kind,
-        has_sign,
-    })
-}
-
-/// Peel up to three `[...]` *prefixes* off the front of a section and
-/// return them plus the remaining body. Quoted literals and escapes
-/// inside the body are respected.
-///
-/// Not every leading bracket is a prefix: elapsed-time markers like
-/// `[h]`, `[mm]`, `[ss]` look syntactically identical to a `[Red]`
-/// colour code, but POI treats them as body content because they drive
-/// the per-kind formatter rather than gating selection. We classify
-/// each candidate bracket against [`is_prefix_bracket`]; the first
-/// non-prefix bracket terminates the prefix scan and the body starts
-/// at that point. Without this rule `[h]:mm` would land with colour
-/// `"h"` and body `":mm"`, and the elapsed-time formatter would never
-/// see the `[h]` it needs.
-fn split_prefixes(section: &str) -> Result<(Vec<String>, String), FormatWarning> {
-    let mut prefixes = Vec::new();
-    let mut rest = section.trim_start_matches(' ');
-    while let Some(stripped) = rest.strip_prefix('[') {
-        // Find the matching `]` at this level. POI prefixes don't nest,
-        // so the first `]` closes the bracket. A quoted `"` can live
-        // inside a prefix (rare but legal: `[$"€"-40C]`). Walk char-by-
-        // char to honour the quote rule.
-        let mut in_quotes = false;
-        let mut found = None;
-        for (idx, ch) in stripped.char_indices() {
-            match ch {
-                '"' => in_quotes = !in_quotes,
-                ']' if !in_quotes => {
-                    found = Some((idx, idx + ch.len_utf8()));
-                    break;
-                }
-                _ => {}
-            }
-        }
-        let Some((inside_end, after_bracket)) = found else {
-            return Err(FormatWarning::new(
-                FormatWarningKind::MalformedFormatCode,
-                section,
-                String::new(),
-                "unterminated bracket prefix in format section",
-            ));
-        };
-        let inside = &stripped[..inside_end];
-        if !is_prefix_bracket(inside) {
-            // Body bracket (elapsed marker, unknown verb) — stop here
-            // and leave the `[…]` for the body to consume.
-            break;
-        }
-        prefixes.push(inside.to_string());
-        rest = &stripped[after_bracket..];
-        if prefixes.len() >= 3 {
-            break;
-        }
-    }
-    Ok((prefixes, rest.to_string()))
-}
-
-/// Decide whether a bracket's content is a prefix (selection /
-/// presentation hint) versus body content (elapsed marker, etc.).
-///
-/// Prefix-kinds POI recognises:
-///
-/// * `$...` — currency / locale.
-/// * `-XXX` — bare locale id (hex).
-/// * `>=`, `<=`, `<>`, `>`, `<`, `=` followed by a number — condition.
-/// * Alphabetic colour name (`Red`, `Black`, `Blue`, `Green`, `White`,
-///   `Magenta`, `Yellow`, `Cyan`) or `Color N`.
-///
-/// Anything else — including the elapsed markers `h`, `m`, `s`, `hh`,
-/// `mm`, `ss` — is body content.
-fn is_prefix_bracket(inside: &str) -> bool {
-    let trimmed = inside.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    if trimmed.starts_with('$') {
-        return true;
-    }
-    if let Some(rest) = trimmed.strip_prefix('-')
-        && !rest.is_empty()
-        && rest.chars().all(|c| c.is_ascii_hexdigit())
-    {
-        return true;
-    }
-    if try_parse_condition(trimmed).is_some() {
-        return true;
-    }
-    if is_known_color(trimmed) {
-        return true;
-    }
-    false
-}
-
-fn is_known_color(token: &str) -> bool {
-    let lower = token.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "black" | "red" | "green" | "white" | "blue" | "magenta" | "yellow" | "cyan"
-    ) || lower.starts_with("color ")
-}
-
-/// Try to parse a bracket prefix like `>=100`, `<0`, `=0`, `<>10`.
-/// Returns `None` if the prefix is not a condition.
-fn try_parse_condition(prefix: &str) -> Option<Condition> {
-    let p = prefix.trim();
-    // Try two-char operators first.
-    let (op_len, ctor): (usize, fn(f64) -> Condition) = if let Some(rest) = p.strip_prefix(">=") {
-        (2 + (p.len() - 2 - rest.len()), Condition::GreaterOrEqual)
-    } else if p.starts_with(">=") {
-        (2, Condition::GreaterOrEqual)
-    } else if p.starts_with("<=") {
-        (2, Condition::LessOrEqual)
-    } else if p.starts_with("<>") {
-        (2, Condition::NotEqual)
-    } else if p.starts_with('>') {
-        (1, Condition::GreaterThan)
-    } else if p.starts_with('<') {
-        (1, Condition::LessThan)
-    } else if p.starts_with('=') {
-        (1, Condition::Equal)
-    } else {
-        return None;
-    };
-    let num_part = p[op_len..].trim();
-    let value: f64 = num_part.parse().ok()?;
-    Some(ctor(value))
-}
-
-/// Classify the body into a [`SectionKind`].
-///
-/// Detection order follows POI: Elapsed (has `[h]`/`[m]`/`[s]`) beats
-/// Date (has calendrical tokens) beats Text (contains `@`) beats
-/// General (keyword) beats Number (default).
-fn classify_kind(body: &str) -> SectionKind {
-    let lower = body.to_ascii_lowercase();
-
-    // Elapsed markers live in bracket prefixes that survived
-    // split_prefixes (POI puts them in the body, not the prefix list).
-    // Scan for `[h]`, `[m]`, `[s]` as substrings.
-    let mut in_quotes = false;
-    let mut i = 0;
-    let bytes = lower.as_bytes();
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'"' {
-            in_quotes = !in_quotes;
-        } else if !in_quotes && b == b'[' {
-            // Check for `[h`, `[m`, `[s`.
-            let rest = &bytes[i + 1..];
-            if matches!(rest.first(), Some(b'h') | Some(b'm') | Some(b's'))
-                && rest
-                    .get(1..)
-                    .map(|r| {
-                        r.starts_with(b"]")
-                            || r.starts_with(b"h]")
-                            || r.starts_with(b"m]")
-                            || r.starts_with(b"s]")
-                            || r.starts_with(b"hh]")
-                            || r.starts_with(b"mm]")
-                            || r.starts_with(b"ss]")
-                    })
-                    .unwrap_or(false)
-            {
-                return SectionKind::Elapsed;
-            }
-        }
-        i += 1;
-    }
-
-    // Text: `@` outside quotes.
-    if has_unquoted(&lower, b'@') {
-        return SectionKind::Text;
-    }
-
-    // General keyword.
-    if is_general_body(&lower) {
-        return SectionKind::General;
-    }
-
-    // Date: any of y/d/h/s, or `am/pm`, `a/p`. The `m` token is handled
-    // in a second pass below because it's ambiguous — it could be month,
-    // minute, or a literal character.
-    let has_unambiguous_date_token = has_unquoted(&lower, b'y')
-        || has_unquoted(&lower, b'd')
-        || has_unquoted(&lower, b'h')
-        || has_unquoted(&lower, b's')
-        || lower.contains("am/pm")
-        || lower.contains("a/p");
-    if has_unambiguous_date_token {
-        return SectionKind::Date;
-    }
-
-    // Lone `m` run — POI classifies bodies like `mmmm`, `mm`, `m` (no
-    // companion `y/d/h/s`, no numeric placeholders) as Date so they
-    // render as month names/numbers. The safeguard is "no numeric
-    // placeholders in the body": `0m` is a Number with a literal `m`
-    // suffix; `mmm` with no digits is a month token. This matches POI's
-    // CellFormatPart kind detection.
-    if has_unquoted(&lower, b'm')
-        && !has_unquoted(&lower, b'0')
-        && !has_unquoted(&lower, b'#')
-        && !has_unquoted(&lower, b'?')
-    {
-        return SectionKind::Date;
-    }
-
-    SectionKind::Number
-}
-
-/// POI's `hasSign()` — any literal `-`, `(`, or `)` outside quotes /
-/// brackets / escape sequences.
-fn body_has_sign(body: &str) -> bool {
-    let mut in_quotes = false;
-    let mut bracket_depth = 0u32;
-    let mut chars = body.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' => in_quotes = !in_quotes,
-            '\\' if !in_quotes => {
-                // Escape consumes the next char — and `\-` is the
-                // canonical way to declare a literal minus, which DOES
-                // count as a sign marker under POI's rule.
-                if matches!(chars.peek(), Some('-') | Some('(') | Some(')')) {
-                    return true;
-                }
-                let _ = chars.next();
-            }
-            '[' if !in_quotes => bracket_depth = bracket_depth.saturating_add(1),
-            ']' if !in_quotes && bracket_depth > 0 => bracket_depth -= 1,
-            '-' | '(' | ')' if !in_quotes && bracket_depth == 0 => return true,
-            _ => {}
-        }
-    }
-    false
-}
-
-fn has_unquoted(body: &str, target: u8) -> bool {
-    let mut in_quotes = false;
-    let mut escape = false;
-    for &b in body.as_bytes() {
-        if escape {
-            escape = false;
-            continue;
-        }
-        match b {
-            b'\\' if !in_quotes => escape = true,
-            b'"' => in_quotes = !in_quotes,
-            _ if in_quotes => {}
-            _ if b == target => return true,
-            _ => {}
-        }
-    }
-    false
-}
-
-fn is_general_body(body: &str) -> bool {
-    let trimmed = body.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    trimmed.eq_ignore_ascii_case("general")
 }
 
 // ---------------------------------------------------------------------------
@@ -696,49 +371,49 @@ mod tests {
         assert_eq!(err.kind, FormatWarningKind::MalformedFormatCode);
     }
 
-    // --- Prefix strip -------------------------------------------------------
+    // --- Brackets -----------------------------------------------------------
 
     #[test]
-    fn locale_prefix_is_extracted() {
-        let p = parse("[$-409]#,##0.00");
-        assert_eq!(p.sections[0].locale.as_deref(), Some("409"));
-        assert_eq!(p.sections[0].body, "#,##0.00");
+    fn brackets_are_resolved_wherever_they_stand() {
+        let cases: &[(&str, &str)] = &[
+            ("[$-409]#,##0.00", "#,##0.00"),
+            ("[$$-409]#,##0.00", r##""$"#,##0.00"##),
+            (r#"[$"€"-40C]0"#, r#""€"0"#),
+            (r"0\ [$CHF-100C]", r#"0\ "CHF""#),
+            (r"0\ [$€-x-euro2]", r#"0\ "€""#),
+            ("0[$MAD]", r#"0"MAD""#),
+            ("[Red]0", "0"),
+            ("[Color10]0", "0"),
+            ("[$€-2][Red][>1]0", r#""€"0"#),
+            (r#""[Red]"0"#, r#""[Red]"0"#),
+            ("[h]:mm", "[h]:mm"),
+        ];
+        for &(code, body) in cases {
+            assert_eq!(parse(code).sections[0].body, body, "{code}");
+        }
     }
 
     #[test]
-    fn currency_plus_locale_prefix_is_extracted() {
-        let p = parse("[$$-409]#,##0.00");
-        assert_eq!(p.sections[0].currency_symbol.as_deref(), Some("$"));
-        assert_eq!(p.sections[0].locale.as_deref(), Some("409"));
-        assert_eq!(p.sections[0].body, "#,##0.00");
+    fn condition_is_extracted_among_other_brackets() {
+        for code in [
+            "[>=100]0",
+            "[Red][>=100][$$-409]0",
+            "[Red][$-409][DBNum1][>= 100]0",
+        ] {
+            assert_eq!(
+                parse(code).sections[0].condition,
+                Some(Condition::GreaterOrEqual(100.0)),
+                "{code}"
+            );
+        }
     }
 
     #[test]
-    fn color_prefix_is_extracted() {
-        let p = parse("[Red]#,##0.00");
-        assert_eq!(p.sections[0].color.as_deref(), Some("red"));
-        assert_eq!(p.sections[0].body, "#,##0.00");
-    }
-
-    #[test]
-    fn condition_prefix_is_extracted() {
-        let p = parse("[>=100]0.00");
-        assert_eq!(
-            p.sections[0].condition,
-            Some(Condition::GreaterOrEqual(100.0))
-        );
-        assert_eq!(p.sections[0].body, "0.00");
-    }
-
-    #[test]
-    fn multiple_prefixes_all_extracted() {
-        let p = parse("[Red][>=100][$$-409]#,##0");
-        let s = &p.sections[0];
-        assert_eq!(s.color.as_deref(), Some("red"));
-        assert_eq!(s.condition, Some(Condition::GreaterOrEqual(100.0)));
-        assert_eq!(s.currency_symbol.as_deref(), Some("$"));
-        assert_eq!(s.locale.as_deref(), Some("409"));
-        assert_eq!(s.body, "#,##0");
+    fn overlong_code_is_refused_with_an_excerpt() {
+        assert!(split_format(&"0".repeat(255)).is_ok());
+        let err = split_format(&"0".repeat(70_000)).unwrap_err();
+        assert_eq!(err.kind, FormatWarningKind::UnhandledNumberFormat);
+        assert!(err.format_code.len() < 100);
     }
 
     // --- Kind detection -----------------------------------------------------
@@ -779,7 +454,49 @@ mod tests {
         assert_eq!(parse("general").sections[0].kind, SectionKind::General);
     }
 
+    #[test]
+    fn only_grammar_characters_decide_the_kind() {
+        let cases: &[(&str, SectionKind)] = &[
+            // The letters of a currency, of padding and of fill are not dates.
+            (r"0\ [$USD]", SectionKind::Number),
+            (r"0\ [$kr-41D]", SectionKind::Number),
+            ("0_d", SectionKind::Number),
+            ("0*s", SectionKind::Number),
+            (r#"0"@"#, SectionKind::Number),
+            ("0[DBNum1]", SectionKind::Number),
+            (r#"General" kg""#, SectionKind::General),
+            (r#""General"0"#, SectionKind::Number),
+            ("[$-409]h:mm AM/PM", SectionKind::Date),
+            ("[$-409]mmmm", SectionKind::Date),
+            ("[HH]:mm", SectionKind::Elapsed),
+        ];
+        for &(code, kind) in cases {
+            assert_eq!(parse(code).sections[0].kind, kind, "{code}");
+        }
+    }
+
     // --- has_sign — the hasSign() contract -----------------------------------
+
+    #[test]
+    fn a_sign_counts_only_where_the_body_is_drawn_for_negatives() {
+        let cases: &[(&str, usize, bool)] = &[
+            ("0.00;(0.00)", 1, true),
+            ("(0.00);0.00", 0, false),
+            (r"0\ \(\k\)", 0, false),
+            ("yyyy-mm-dd", 0, false),
+            // Width hints and exponents draw no sign.
+            ("0;0_)", 1, false),
+            ("0;0*-", 1, false),
+            ("0;0E-0", 1, false),
+            ("[<0](0);0", 0, true),
+            ("[<100](0);0", 0, false),
+            ("[>=0]0;(0)", 1, true),
+            ("[>=100]0;(0)", 1, false),
+        ];
+        for &(code, idx, expected) in cases {
+            assert_eq!(parse(code).sections[idx].has_sign, expected, "{code}");
+        }
+    }
 
     #[test]
     fn positive_body_has_no_sign() {
@@ -875,5 +592,8 @@ mod tests {
         assert_eq!(select_section_index(&p, 150.0), 0);
         assert_eq!(select_section_index(&p, -5.0), 1);
         assert_eq!(select_section_index(&p, 50.0), 2);
+        // The text section never takes a number.
+        let p = parse("[>=100]0.0;0;@");
+        assert_eq!(select_section_index(&p, 50.0), 1);
     }
 }
