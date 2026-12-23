@@ -4,22 +4,23 @@ mod pagination;
 use std::io::Cursor;
 
 use crate::error::{IdpError, IdpResult, Warning, WarningKind};
+use crate::formats::package::rels_path;
 use crate::model::DocumentFormat;
 use crate::model::DocumentMetadata;
 use crate::model::{PaginationBasis, PaginationProvenance};
 use crate::traits::DecodeResult;
 
-use super::PATH_DOCUMENT_XML;
 use super::body::parse_body_xml;
 use super::numbering::parse_numbering;
 use super::rels::{
-    DocumentPageCounts, collect_media, estimate_page_count, estimate_page_count_with_warnings,
+    DocumentPageCounts, MediaCache, estimate_page_count, estimate_page_count_with_warnings,
     parse_document_page_counts, parse_rels, read_zip_entry, read_zip_entry_opt,
 };
 use super::styles::parse_styles;
-use super::types::{DocxPackageIssueCounts, PartContext};
+use super::types::{DocxPackageIssueCounts, PartContext, RelType};
+use super::{PATH_DOCUMENT_XML, PATH_NUMBERING_XML, PATH_STYLES_XML};
 use package::{
-    append_docx_package_infrastructure_summaries, process_secondary_parts, rels_path_for_document,
+    append_docx_package_infrastructure_summaries, process_secondary_parts, related_part_path,
     resolve_document_path,
 };
 use pagination::{docx_pagination_warning, resolve_docx_page_count};
@@ -37,7 +38,7 @@ pub(super) fn decode_docx_metadata(data: &[u8]) -> IdpResult<DocumentMetadata> {
     };
 
     let app_page_count = estimate_page_count(&mut archive);
-    let doc_counts = read_zip_entry_opt(&mut archive, doc_path)
+    let doc_counts = read_zip_entry_opt(&mut archive, &doc_path)
         .and_then(|xml| parse_document_page_counts(&xml).ok())
         .unwrap_or_default();
     let (page_count, page_count_provenance) = resolve_docx_page_count(app_page_count, doc_counts);
@@ -67,15 +68,27 @@ pub(super) fn decode_docx(data: &[u8]) -> IdpResult<DecodeResult> {
 
     let doc_rels = parse_rels(
         &mut archive,
-        rels_path_for_document(doc_path),
+        &rels_path(&doc_path),
         &mut warnings,
         true,
         &mut package_issue_counts,
     );
-    let styles = parse_styles(&mut archive, &mut warnings, &mut package_issue_counts);
-    let numbering = parse_numbering(&mut archive, &mut warnings, &mut package_issue_counts);
-    let media = collect_media(
+    let styles = parse_styles(
         &mut archive,
+        &related_part_path(&doc_path, &doc_rels, RelType::Styles, PATH_STYLES_XML),
+        &mut warnings,
+        &mut package_issue_counts,
+    );
+    let numbering = parse_numbering(
+        &mut archive,
+        &related_part_path(&doc_path, &doc_rels, RelType::Numbering, PATH_NUMBERING_XML),
+        &mut warnings,
+        &mut package_issue_counts,
+    );
+    let mut media_cache = MediaCache::default();
+    let media = media_cache.collect(
+        &mut archive,
+        &doc_path,
         &doc_rels,
         &mut warnings,
         &mut package_issue_counts,
@@ -83,24 +96,14 @@ pub(super) fn decode_docx(data: &[u8]) -> IdpResult<DecodeResult> {
     let app_page_count =
         estimate_page_count_with_warnings(&mut archive, &mut warnings, &mut package_issue_counts);
 
-    let doc_xml = read_zip_entry(&mut archive, doc_path)?;
-    let doc_page_counts = match parse_document_page_counts(&doc_xml) {
-        Ok(counts) => counts,
-        Err(e) => {
-            warnings.push(Warning {
-                kind: WarningKind::MalformedContent,
-                message: format!("Failed to parse pagination markers in {}: {}", doc_path, e),
-                page: None,
-            });
-            DocumentPageCounts::default()
-        }
-    };
+    let doc_xml = read_zip_entry(&mut archive, &doc_path)?;
     let mut primitives = Vec::new();
     let mut source_order: u64 = 0;
     let mut current_page: u32 = 0;
     let mut y_position: f32 = 0.0;
+    let mut next_table_id: u32 = 0;
 
-    let _ = parse_body_xml(
+    let body = parse_body_xml(
         &doc_xml,
         &styles,
         &numbering,
@@ -110,31 +113,30 @@ pub(super) fn decode_docx(data: &[u8]) -> IdpResult<DecodeResult> {
         &mut source_order,
         &mut current_page,
         &mut y_position,
+        &mut next_table_id,
         &mut warnings,
         PartContext::Body,
     );
 
     process_secondary_parts(
         &mut archive,
+        &doc_path,
         &doc_rels,
         &styles,
         &numbering,
+        &mut media_cache,
         &mut primitives,
         &mut source_order,
+        &mut next_table_id,
         &mut warnings,
         &mut package_issue_counts,
     );
 
     append_docx_package_infrastructure_summaries(&mut warnings, &package_issue_counts);
 
-    let detected_page_count = current_page + 1;
-    let explicit_page_counts = if detected_page_count > 1 {
-        DocumentPageCounts {
-            explicit_pages: Some(detected_page_count),
-            ..doc_page_counts
-        }
-    } else {
-        doc_page_counts
+    let explicit_page_counts = DocumentPageCounts {
+        rendered_pages: (body.rendered_page_breaks > 0).then(|| body.rendered_page_breaks + 1),
+        explicit_pages: (current_page > 0).then(|| current_page + 1),
     };
     let (resolver_page_count, resolver_provenance) =
         resolve_docx_page_count(app_page_count, explicit_page_counts);

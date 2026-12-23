@@ -8,7 +8,7 @@ use quick_xml::reader::Reader;
 
 use crate::error::{Warning, WarningKind};
 use crate::formats::package::decode_xml;
-use crate::formats::xml_utils::{attr_value, bool_attr, local_name};
+use crate::formats::xml_utils::{attr, bool_attr, local_name};
 
 use super::rels::read_zip_entry_opt;
 use super::types::{DocxPackageIssueCounts, ResolvedStyle};
@@ -19,19 +19,19 @@ use super::types::{DocxPackageIssueCounts, ResolvedStyle};
 
 pub(crate) fn parse_styles(
     archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    path: &str,
     warnings: &mut Vec<Warning>,
     package_issue_counts: &mut DocxPackageIssueCounts,
 ) -> HashMap<String, ResolvedStyle> {
     let mut styles: HashMap<String, ResolvedStyle> = HashMap::new();
 
-    let xml = match read_zip_entry_opt(archive, super::PATH_STYLES_XML) {
+    let xml = match read_zip_entry_opt(archive, path) {
         Some(x) => x,
         None => {
             warnings.push(Warning {
                 kind: WarningKind::MissingPart,
                 message: format!(
-                    "Optional style part missing: {}. Paragraphs will use decoder defaults.",
-                    super::PATH_STYLES_XML
+                    "Optional style part missing: {path}. Paragraphs will use decoder defaults."
                 ),
                 page: None,
             });
@@ -64,94 +64,55 @@ fn parse_raw_styles(
     let mut styles = HashMap::new();
     let xml = decode_xml(xml);
     let mut reader = Reader::from_str(&xml);
-    reader.config_mut().trim_text(true);
-    let mut buf = Vec::new();
+    reader.config_mut().expand_empty_elements = true;
 
     let mut current_style: Option<ResolvedStyle> = None;
     let mut in_rpr = false;
     let mut in_ppr = false;
+    // Inside `*PrChange`, which holds the properties before a tracked change.
+    let mut superseded_depth = 0_u32;
 
     loop {
-        match reader.read_event_into(&mut buf) {
+        match reader.read_event() {
+            Ok(Event::Start(_)) if superseded_depth > 0 => superseded_depth += 1,
+            Ok(Event::End(_)) if superseded_depth > 0 => superseded_depth -= 1,
             Ok(Event::Start(ref e)) => {
-                let qn = e.name();
-                let name = local_name(qn);
-                match name {
-                    "style" => {
-                        let mut style = ResolvedStyle::default();
-                        for attr in e.attributes().flatten() {
-                            if local_name(attr.key) == "styleId" {
-                                style.style_id = attr_value(&attr);
-                            }
-                        }
-                        current_style = Some(style);
-                    }
-                    "rPr" if current_style.is_some() => in_rpr = true,
-                    "pPr" if current_style.is_some() => in_ppr = true,
-                    _ => {}
+                let name = local_name(e.name());
+                if name == "style" {
+                    current_style = Some(ResolvedStyle {
+                        style_id: attr(e, "styleId").unwrap_or_default(),
+                        ..Default::default()
+                    });
+                    continue;
                 }
-            }
-            Ok(Event::Empty(ref e)) => {
-                let qn = e.name();
-                let name = local_name(qn);
-                if let Some(ref mut style) = current_style {
-                    match name {
-                        "name" => {
-                            for attr in e.attributes().flatten() {
-                                if local_name(attr.key) == "val" {
-                                    style.name = attr_value(&attr);
-                                }
-                            }
-                        }
-                        "basedOn" => {
-                            for attr in e.attributes().flatten() {
-                                if local_name(attr.key) == "val" {
-                                    style.based_on = Some(attr_value(&attr));
-                                }
-                            }
-                        }
-                        "b" if in_rpr => {
-                            style.is_bold = Some(bool_attr(e, true));
-                        }
-                        "i" if in_rpr => {
-                            style.is_italic = Some(bool_attr(e, true));
-                        }
-                        "sz" if in_rpr => {
-                            for attr in e.attributes().flatten() {
-                                if local_name(attr.key) == "val"
-                                    && let Ok(v) = attr_value(&attr).parse::<u32>()
-                                {
-                                    style.font_size_half_pt = Some(v);
-                                }
-                            }
-                        }
-                        "rFonts" if in_rpr => {
-                            for attr in e.attributes().flatten() {
-                                let k = local_name(attr.key);
-                                if k == "ascii" || k == "hAnsi" || k == "cs" {
-                                    style.font_name = Some(attr_value(&attr));
-                                    break;
-                                }
-                            }
-                        }
-                        "color" if in_rpr => {
-                            for attr in e.attributes().flatten() {
-                                if local_name(attr.key) == "val" {
-                                    style.color = Some(attr_value(&attr));
-                                }
-                            }
-                        }
-                        "outlineLvl" if in_ppr => {
-                            for attr in e.attributes().flatten() {
-                                if local_name(attr.key) == "val"
-                                    && let Ok(v) = attr_value(&attr).parse::<u8>()
-                                {
-                                    style.outline_level = Some(v);
-                                }
-                            }
-                        }
-                        _ => {}
+                let Some(style) = &mut current_style else {
+                    continue;
+                };
+                match name {
+                    _ if name.ends_with("PrChange") => superseded_depth = 1,
+                    "rPr" => in_rpr = true,
+                    "pPr" => in_ppr = true,
+                    "name" => style.name = attr(e, "val").unwrap_or_default(),
+                    "basedOn" => style.based_on = attr(e, "val"),
+                    "b" if in_rpr => style.is_bold = Some(bool_attr(e, true)),
+                    "i" if in_rpr => style.is_italic = Some(bool_attr(e, true)),
+                    "sz" if in_rpr => {
+                        style.font_size_half_pt = attr(e, "val").and_then(|v| v.parse().ok());
                     }
+                    "rFonts" if in_rpr => {
+                        style.font_name = ["ascii", "hAnsi", "cs"]
+                            .into_iter()
+                            .find_map(|script| attr(e, script));
+                    }
+                    "color" if in_rpr => style.color = attr(e, "val"),
+                    "outlineLvl" if in_ppr => {
+                        style.outline_level = attr(e, "val").and_then(|v| v.parse().ok());
+                    }
+                    "numId" if in_ppr => style.num_id = attr(e, "val"),
+                    "ilvl" if in_ppr => {
+                        style.num_level = attr(e, "val").and_then(|v| v.parse().ok());
+                    }
+                    _ => {}
                 }
             }
             Ok(Event::End(ref e)) => {
@@ -182,7 +143,6 @@ fn parse_raw_styles(
             }
             _ => {}
         }
-        buf.clear();
     }
 
     styles
@@ -251,6 +211,8 @@ fn resolve_style_internal(
             is_italic: style.is_italic.or(parent.is_italic),
             color: style.color.clone().or(parent.color),
             outline_level: style.outline_level.or(parent.outline_level),
+            num_id: style.num_id.clone().or(parent.num_id),
+            num_level: style.num_level.or(parent.num_level),
             based_on: style.based_on.clone(),
         }
     } else {

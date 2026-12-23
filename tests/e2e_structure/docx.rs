@@ -152,8 +152,8 @@ fn e2e_docx_project_status_has_list_content() {
         collect_nodes_by_kind(&result.root, &|k| matches!(k, NodeKind::ListItem { .. }));
     assert_eq!(
         list_items.len(),
-        0,
-        "python-docx List Bullet without numPr should produce 0 ListItem nodes"
+        5,
+        "the List Bullet style puts its paragraphs in a list"
     );
 }
 

@@ -357,11 +357,11 @@ fn decode_sdt_content() {
 }
 
 #[test]
-fn decode_alternate_content_prefers_fallback() {
+fn decode_alternate_content_takes_the_choice_it_understands() {
     let body = r#"
     <mc:AlternateContent>
       <mc:Choice Requires="wps">
-        <w:p><w:r><w:t>Choice content (should be skipped)</w:t></w:r></w:p>
+        <w:p><w:r><w:t>Choice content</w:t></w:r></w:p>
       </mc:Choice>
       <mc:Fallback>
         <w:p><w:r><w:t>Fallback content</w:t></w:r></w:p>
@@ -374,10 +374,7 @@ fn decode_alternate_content_prefers_fallback() {
     let result = decoder.decode(docx).unwrap();
 
     assert_eq!(result.primitives.len(), 1);
-    assert_eq!(
-        result.primitives[0].text_content(),
-        Some("Fallback content")
-    );
+    assert_eq!(result.primitives[0].text_content(), Some("Choice content"));
 }
 
 #[test]

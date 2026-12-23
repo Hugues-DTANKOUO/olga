@@ -51,6 +51,36 @@ fn read_part_bounded(
     Ok(Some(data))
 }
 
+/// Path of the part that `target` names in a relationship of `source`.
+///
+/// A leading `/` starts at the package root; anything else is relative to the
+/// folder of `source` and may climb out of it.
+pub(crate) fn resolve_part_path(source: &str, target: &str) -> String {
+    let folder = match source.rsplit_once('/') {
+        Some((folder, _)) if !target.starts_with('/') => folder,
+        _ => "",
+    };
+    let mut path: Vec<&str> = Vec::new();
+    for segment in folder.split('/').chain(target.split('/')) {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                path.pop();
+            }
+            _ => path.push(segment),
+        }
+    }
+    path.join("/")
+}
+
+/// Path of the relationships of `part`.
+pub(crate) fn rels_path(part: &str) -> String {
+    match part.rsplit_once('/') {
+        Some((folder, name)) => format!("{folder}/_rels/{name}.rels"),
+        None => format!("_rels/{part}.rels"),
+    }
+}
+
 /// Decode the bytes of an XML part.
 ///
 /// OPC allows UTF-8 and UTF-16 (ECMA-376-2 §8.1.4), with or without a byte
@@ -122,6 +152,21 @@ mod tests {
         if let Ok(Some(content)) = read_part(&mut archive, "a.xml") {
             assert!(content.capacity() <= 2 * MAX_PREALLOCATION as usize);
         }
+    }
+
+    #[test]
+    fn relationship_targets_resolve_inside_the_package() {
+        let from_document = |target| resolve_part_path("word/document.xml", target);
+        assert_eq!(from_document("media/a.png"), "word/media/a.png");
+        assert_eq!(from_document("/media/a.png"), "media/a.png");
+        assert_eq!(from_document("../media/./a.png"), "media/a.png");
+        assert_eq!(from_document("../../../a.png"), "a.png");
+        assert_eq!(resolve_part_path("", "xl/workbook.xml"), "xl/workbook.xml");
+        assert_eq!(
+            rels_path("word/document.xml"),
+            "word/_rels/document.xml.rels"
+        );
+        assert_eq!(rels_path("a.xml"), "_rels/a.xml.rels");
     }
 
     #[test]
