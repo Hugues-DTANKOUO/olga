@@ -89,7 +89,7 @@ mod ssf_fixtures;
 
 // `parse_excel_number_format` and the `CellNumberFormat` enum survive
 // from the original classifier implementation as the workbook-style category:
-// `sheets::raw::read_raw_cell_content` keeps the stored text of `Text` cells.
+// `sheets::raw::numeric_text` keeps the stored text of `Text` cells.
 pub(crate) use legacy::{CellNumberFormat, parse_excel_number_format};
 
 // Re-export the new contract types. These are plumbed into the emission

@@ -79,7 +79,7 @@ pub(crate) fn format_unstyled_number(text: &str) -> String {
     if digits.bytes().all(|b| b.is_ascii_digit()) {
         return text.to_string();
     }
-    match text.parse::<f64>() {
+    match text.trim().parse::<f64>() {
         Ok(value) if value.is_finite() => format_general_exact(value),
         _ => text.to_string(),
     }
