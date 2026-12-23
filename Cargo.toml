@@ -97,6 +97,7 @@ harness = false
 [[bench]]
 name = "pipeline_bench"
 harness = false
+required-features = ["pdf", "docx", "xlsx", "html"]
 
 [[bench]]
 name = "table_bench"

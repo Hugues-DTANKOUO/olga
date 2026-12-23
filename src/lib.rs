@@ -33,6 +33,7 @@ pub mod error;
 pub mod formats;
 pub mod model;
 pub mod output;
+#[cfg(any(feature = "pdf", feature = "docx", feature = "xlsx", feature = "html"))]
 pub(crate) mod pipeline; // PrimitiveSink trait for incremental decoder emission
 pub mod structure;
 pub mod traits;
