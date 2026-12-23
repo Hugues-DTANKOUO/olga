@@ -19,14 +19,7 @@ version = 2
 # failing the build on ecosystem inertia.
 unmaintained = "workspace"
 yanked = "deny"
-ignore = [
-    # RUSTSEC-2020-0144: `lzw` 0.10.0 is unmaintained (not a CVE — the
-    # author is unresponsive). Pulled in transitively by pdf_oxide 0.3.36
-    # for CCITT/LZW-compressed PDF streams; the suggested replacement
-    # `weezl` (same author) requires pdf_oxide to bump. Revisit when
-    # pdf_oxide > 0.3.36 ships a swap.
-    "RUSTSEC-2020-0144",
-]
+ignore = []
 
 [licenses]
 version = 2
@@ -39,7 +32,6 @@ confidence-threshold = 0.93
 # add it here with intent rather than pre-loading a wide allowlist.
 allow = [
     "Apache-2.0",
-    "Apache-2.0 WITH LLVM-exception",
     "MIT",
     "BSD-2-Clause",
     "BSD-3-Clause",
@@ -68,23 +60,7 @@ deny = [
     { name = "openssl" },
     { name = "openssl-sys" },
 ]
-# Acknowledged duplicates — each entry pins the *older* side of a known
-# upstream version skew so any *new* duplicate still surfaces as a warning.
-# Revisit when the listed transitive consumer publishes a bump.
-skip = [
-    # pdf_oxide 0.3.36 pulls tiff 0.11 directly *and* image 0.24 → tiff 0.9.
-    # Drops when pdf_oxide consolidates its image decoders.
-    { crate = "tiff@0.9.1", reason = "image 0.24 → tiff 0.9; pdf_oxide also pulls tiff 0.11 directly" },
-    # Same pdf_oxide → image 0.24 path pulls png 0.17 → bitflags 1. Olga's
-    # other direct/transitive deps all use bitflags 2. Drops with the
-    # image 0.24 consolidation above.
-    { crate = "bitflags@1.3.2", reason = "image 0.24 → png 0.17 → bitflags 1; everywhere else is bitflags 2" },
-    # wit-bindgen shows up twice on WASI targets only: getrandom 0.3
-    # (via rand 0.9) → wit-bindgen 0.57, getrandom 0.4 (via tempfile /
-    # uuid) → wit-bindgen 0.51. Zero code impact on our native targets
-    # (cfg-gated to WASI). Drops when getrandom 0.4 bumps to wit-bindgen 0.57.
-    { crate = "wit-bindgen@0.51.0", reason = "getrandom 0.4 → wit-bindgen 0.51; WASI-only, cfg-gated" },
-]
+skip = []
 skip-tree = []
 
 [sources]
