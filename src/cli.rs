@@ -56,11 +56,11 @@ pub struct Cli {
     #[arg(short, long, global = true)]
     pub quiet: bool,
 
-    /// Show detailed processing information.
+    /// List every warning about the document on stderr.
     #[arg(short, long, global = true)]
     pub verbose: bool,
 
-    /// Disable colored output.
+    /// Disable colors on stderr (as does the NO_COLOR environment variable).
     #[arg(long, global = true)]
     pub no_color: bool,
 
@@ -111,16 +111,6 @@ pub enum Commands {
 }
 
 impl Cli {
-    /// Resolve the input path — either from the subcommand or the top-level arg.
-    pub fn input_path(&self) -> Option<&PathBuf> {
-        match &self.command {
-            Some(Commands::Inspect { input }) => Some(input),
-            Some(Commands::Search { input, .. }) => Some(input),
-            Some(Commands::Pages { input, .. }) => Some(input),
-            None => self.input.as_ref(),
-        }
-    }
-
     /// Resolve the output format.
     pub fn output_format(&self) -> Result<OutputFormat, String> {
         self.format.parse()

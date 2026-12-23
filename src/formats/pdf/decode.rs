@@ -2,8 +2,9 @@ mod paths;
 mod text;
 
 use pdf_oxide::PdfDocument;
+use pdf_oxide::object::Object;
 
-use crate::error::{IdpError, IdpResult, Warning};
+use crate::error::{IdpResult, Warning, WarningKind};
 use crate::model::*;
 use crate::traits::DecodeResult;
 
@@ -13,53 +14,55 @@ use super::artifact_risk::ArtifactRiskCollector;
 use super::artifact_text::build_text_artifact_suppression_plan;
 use super::language::extract_declared_document_language;
 use super::metadata;
-use super::resources::build_page_cache;
+use super::resources::load_page;
 use super::tagged::load_tagged_pdf_context;
 use super::types::RawImage;
 
 pub(super) fn decode_pdf(data: Vec<u8>) -> IdpResult<DecodeResult> {
-    let file_size = data.len() as u64;
-    let mut doc = PdfDocument::from_bytes(data)
-        .map_err(|e| IdpError::UnsupportedFormat(format!("Failed to open PDF: {}", e)))?;
-
-    let page_count = doc.page_count().map_err(|e| IdpError::Decode {
-        context: "PDF decode".into(),
-        message: format!("Failed to get page count: {}", e),
-    })?;
+    let file_size = data.len();
+    let doc = metadata::open(data)?;
+    let page_count = metadata::page_count(&doc)?;
 
     let mut primitives: Vec<Primitive> = Vec::with_capacity(page_count * 200);
     let mut warnings: Vec<Warning> = Vec::with_capacity(page_count);
     let mut images: Vec<ExtractedImage> = Vec::new();
     let mut source_order: u64 = 0;
-    let mut all_page_dimensions: Vec<PageDimensions> = Vec::with_capacity(page_count);
-    let declared_document_lang = extract_declared_document_language(&mut doc, &mut warnings);
-    let tagged_context = load_tagged_pdf_context(&mut doc, &mut warnings);
-    let (artifact_plan, mut cached_page0_spans) = if tagged_context.use_structure_reading_order() {
-        build_text_artifact_suppression_plan(&mut doc, &tagged_context, &mut warnings)
+    let page_dimensions: Vec<PageDimensions> = (0..page_count)
+        .map(|page_idx| metadata::extract_page_dims(&doc, page_idx, &mut warnings))
+        .collect();
+    let declared_document_lang = extract_declared_document_language(&doc, &mut warnings);
+    let tagged_context = load_tagged_pdf_context(&doc, &mut warnings);
+    let artifact_plan = if tagged_context.use_structure_reading_order() {
+        build_text_artifact_suppression_plan(&doc, &tagged_context, &page_dimensions, &mut warnings)
     } else {
-        (Default::default(), None)
+        Default::default()
     };
     let mut extracted_document_chars = Vec::new();
     let mut artifact_risk = ArtifactRiskCollector::default();
 
-    let page_cache = build_page_cache(&mut doc, page_count).ok();
-
-    for page_idx in 0..page_count {
+    for (page_idx, page_dims) in page_dimensions.iter().enumerate() {
         let page_prim_start = primitives.len();
-        let page_dims = metadata::extract_page_dims(&mut doc, page_idx, &mut warnings);
-        all_page_dimensions.push(page_dims);
-
         let page_num = page_idx as u32;
+        let page = match load_page(&doc, page_idx) {
+            Ok(page) => page,
+            Err(err) => {
+                warnings.push(Warning {
+                    kind: WarningKind::MalformedContent,
+                    message: format!("Page {page_idx} could not be read: {err}"),
+                    page: Some(page_num),
+                });
+                continue;
+            }
+        };
 
         text::extract_page_text(text::PageTextDecodeContext {
-            doc: &mut doc,
-            page_idx,
+            doc: &doc,
             page_num,
-            page_dims: &page_dims,
+            page: &page,
+            page_dims,
             declared_document_lang: declared_document_lang.as_ref(),
             tagged_context: &tagged_context,
             artifact_rules: artifact_plan.rules_for_page(page_num),
-            cached_page0_spans: &mut cached_page0_spans,
             source_order: &mut source_order,
             warnings: &mut warnings,
             primitives: &mut primitives,
@@ -67,35 +70,32 @@ pub(super) fn decode_pdf(data: Vec<u8>) -> IdpResult<DecodeResult> {
         });
 
         paths::extract_page_paths(paths::PagePathDecodeContext {
-            doc: &mut doc,
+            doc: &doc,
             page_idx,
             page_num,
-            page_dims: &page_dims,
+            page_dims,
             tagged_context: &tagged_context,
-            cached_page: page_cache.as_ref().and_then(|c| c.get(page_idx)),
+            resources: &page.resources,
             artifact_risk: &mut artifact_risk,
             source_order: &mut source_order,
             warnings: &mut warnings,
             primitives: &mut primitives,
         });
 
-        let cached_dict = page_cache
-            .as_ref()
-            .and_then(|c| c.get(page_idx).map(|p| &p.page_dict));
         apply_link_annotations(
-            &mut doc,
-            page_idx,
-            &page_dims,
+            &doc,
+            page_num,
+            page_dims,
+            &page.dict,
             &mut primitives[page_prim_start..],
             &mut warnings,
-            cached_dict,
         );
 
         extract_page_images(
-            &mut doc,
-            page_idx,
+            &doc,
             page_num,
-            &page_dims,
+            page_dims,
+            &page.resources,
             &tagged_context,
             &mut warnings,
             &mut images,
@@ -120,16 +120,7 @@ pub(super) fn decode_pdf(data: Vec<u8>) -> IdpResult<DecodeResult> {
         }
     }
 
-    let metadata = DocumentMetadata {
-        format: DocumentFormat::Pdf,
-        page_count: page_count as u32,
-        page_count_provenance: PaginationProvenance::observed(PaginationBasis::PhysicalPages),
-        page_dimensions: all_page_dimensions,
-        encrypted: doc.is_encrypted(),
-        text_extraction_allowed: !doc.is_encrypted(),
-        file_size,
-        title: None,
-    };
+    let metadata = metadata::document_metadata(&doc, file_size, page_dimensions);
 
     Ok(DecodeResult {
         metadata,
@@ -147,19 +138,19 @@ pub(super) fn decode_pdf(data: Vec<u8>) -> IdpResult<DecodeResult> {
 /// baselines. Images flow through
 /// [`crate::api::Document::images`] / [`crate::api::Page::images`].
 fn extract_page_images(
-    doc: &mut PdfDocument,
-    page_idx: usize,
+    doc: &PdfDocument,
     page_num: u32,
     page_dims: &PageDimensions,
+    resources: &Object,
     tagged_context: &super::tagged::TaggedPdfContext,
     warnings: &mut Vec<Warning>,
     images: &mut Vec<ExtractedImage>,
 ) {
-    let pdf_images = match doc.extract_images(page_idx) {
+    let pdf_images = match doc.extract_images(page_num as usize) {
         Ok(imgs) => imgs,
         Err(err) => {
             warnings.push(Warning {
-                kind: crate::error::WarningKind::PartialExtraction,
+                kind: WarningKind::PartialExtraction,
                 message: format!("Failed to extract images on this page: {}", err),
                 page: Some(page_num),
             });
@@ -171,7 +162,7 @@ fn extract_page_images(
         return;
     }
 
-    let appearances = scan_page_image_appearances(doc, page_idx, warnings);
+    let appearances = scan_page_image_appearances(doc, page_num, resources, warnings);
     let page_ctx = tagged_context.page_context(page_num);
     let raw_images: Vec<RawImage> = convert_images(
         &pdf_images,

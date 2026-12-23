@@ -40,7 +40,7 @@ use crate::structure::{StructureConfig, StructureEngine, StructureResult};
 use crate::traits::{DecodeResult, FormatDecoder};
 
 use super::chunks::{self, Chunk};
-use super::format::{Format, detect_format, format_from_extension};
+use super::format::{Format, detect_file_format, detect_format};
 use super::links::{self, Link};
 use super::outline::OutlineEntry;
 use super::page::Page;
@@ -64,23 +64,13 @@ impl Document {
 
     /// Open a document from a filesystem path.
     ///
-    /// The format is detected first from magic bytes, then falls back to the
-    /// file extension if the byte signature is ambiguous.
+    /// The format is that of the content; the extension only decides when the
+    /// content has no known signature.
     pub fn open(path: impl AsRef<Path>) -> IdpResult<Self> {
         let path = path.as_ref();
         let data = fs::read(path)?;
 
-        // Prefer magic-byte detection; fall back to the file extension when
-        // sniffing fails (e.g., files without a PDF header that we trust by
-        // extension, or ZIP archives whose flavor we can't determine).
-        let format = match detect_format(&data) {
-            Ok(f) => f,
-            Err(sniff_err) => match path.extension().and_then(|s| s.to_str()) {
-                Some(ext) => format_from_extension(ext)?,
-                None => return Err(sniff_err),
-            },
-        };
-
+        let format = detect_file_format(&data, path)?;
         Self::from_bytes_with_format(data, format)
     }
 
@@ -98,12 +88,8 @@ impl Document {
 
     fn from_bytes_with_format(data: Vec<u8>, format: Format) -> IdpResult<Self> {
         // Pre-flight: validate metadata so constructors fail loudly on
-        // unreadable / encrypted / unsupported inputs.
-        let metadata = metadata_for(format, &data)?;
-
-        if !metadata.is_processable() {
-            return Err(IdpError::EncryptedDocument);
-        }
+        // unreadable / locked / unsupported inputs.
+        let metadata = decoder_for(format)?.metadata(&data)?;
 
         Ok(Self {
             inner: Arc::new(DocumentInner {
@@ -143,26 +129,24 @@ impl Document {
         &self.inner.metadata
     }
 
-    /// Non-fatal warnings collected during decoding.
+    /// Non-fatal warnings about the document, from decoding and from structure
+    /// detection.
     ///
-    /// Returns an empty slice until the document has been decoded. Triggering
-    /// any content accessor (`text`, `markdown`, `outline`, `to_json`, …)
-    /// forces the decode and populates warnings.
+    /// Forces both on first call. Empty when decoding fails outright, which
+    /// [`Self::to_json`] and [`Self::processability`] report.
     pub fn warnings(&self) -> &[Warning] {
-        match self.inner.cached_decode.get() {
-            Some(dr) => &dr.warnings,
-            None => &[],
+        match self.inner.structure() {
+            Ok(sr) => &sr.warnings,
+            Err(_) => &[],
         }
     }
 
-    /// Whether the document can be processed (not encrypted, or extraction
-    /// is allowed). Shortcut for `metadata().is_processable()`.
+    /// Whether anything useful can be read from the document. Shortcut for
+    /// `processability().is_processable`, which says why when it is `false`.
     ///
-    /// For a richer report that also considers decode outcomes (empty
-    /// content, decoder failures, structure heuristics, recoverable
-    /// warnings) see [`Self::processability`].
+    /// Forces a decode on first call.
     pub fn is_processable(&self) -> bool {
-        self.inner.metadata.is_processable()
+        self.processability().is_processable
     }
 
     // -----------------------------------------------------------------------
@@ -198,7 +182,8 @@ impl Document {
         join_pages(self.inner.text_by_page())
     }
 
-    /// Per-page plain-text extraction. Keys are 1-based page numbers.
+    /// Per-page plain-text extraction. Keys are 1-based page numbers; a page
+    /// that holds no text has no entry.
     pub fn text_by_page(&self) -> BTreeMap<usize, String> {
         self.inner.text_by_page().clone()
     }
@@ -339,9 +324,7 @@ impl Document {
 
     /// Health-check report consolidating every signal the engine emits.
     ///
-    /// Unlike [`Self::is_processable`], which only inspects pre-flight
-    /// metadata, this method forces a decode + structure pass and folds in:
-    ///   * encryption status and extraction rights,
+    /// Forces a decode + structure pass and folds in:
     ///   * decoder failure (treated as a blocker),
     ///   * zero-content documents (blocker even when warnings are benign),
     ///   * approximate pagination and heuristic structure (degradations),
@@ -351,12 +334,6 @@ impl Document {
     /// at most once in `blockers` or `degradations`, and ordering is stable
     /// across runs. See [`Processability`] for the full shape.
     pub fn processability(&self) -> Processability {
-        // Fast path: metadata already says we can't process this document.
-        // No decode attempt, no cache side effects.
-        if !self.inner.metadata.is_processable() {
-            return processability::from_blocked_metadata(&self.inner.metadata);
-        }
-
         // Force decode + structure so warnings and heuristic signals are
         // available. A structuring failure downgrades us to `Blocked`.
         let sr = match self.inner.structure() {
@@ -412,15 +389,9 @@ impl DocumentInner {
         if let Some(dr) = self.cached_decode.get() {
             return Ok(dr);
         }
-        let dr = decode_for(self.format, self.data.clone())?;
-        // Race-safe: a concurrent caller may have populated the slot first.
-        // Either set succeeds and we return `dr` via the cache, or it fails
-        // silently and we return the already-stored value.
-        let _ = self.cached_decode.set(dr);
-        Ok(self
-            .cached_decode
-            .get()
-            .expect("decode cache was just populated"))
+        let dr = decoder_for(self.format)?.decode(self.data.clone())?;
+        // A concurrent caller may have filled the slot first; its value wins.
+        Ok(self.cached_decode.get_or_init(|| dr))
     }
 
     fn structure(&self) -> IdpResult<&StructureResult> {
@@ -440,11 +411,7 @@ impl DocumentInner {
         };
         let engine = StructureEngine::new(StructureConfig::default()).with_default_detectors();
         let sr = engine.structure(cloned);
-        let _ = self.cached_structure.set(sr);
-        Ok(self
-            .cached_structure
-            .get()
-            .expect("structure cache was just populated"))
+        Ok(self.cached_structure.get_or_init(|| sr))
     }
 
     /// Raster images for a single page (0-based index).
@@ -507,25 +474,13 @@ impl DocumentInner {
     }
 
     pub(super) fn text_by_page(&self) -> &BTreeMap<usize, String> {
-        if let Some(m) = self.cached_text_by_page.get() {
-            return m;
-        }
-        let map = self.render_by_page(RenderKind::Text);
-        let _ = self.cached_text_by_page.set(map);
         self.cached_text_by_page
-            .get()
-            .expect("text cache was just populated")
+            .get_or_init(|| self.render_by_page(RenderKind::Text))
     }
 
     pub(super) fn markdown_by_page(&self) -> &BTreeMap<usize, String> {
-        if let Some(m) = self.cached_markdown_by_page.get() {
-            return m;
-        }
-        let map = self.render_by_page(RenderKind::Markdown);
-        let _ = self.cached_markdown_by_page.set(map);
         self.cached_markdown_by_page
-            .get()
-            .expect("markdown cache was just populated")
+            .get_or_init(|| self.render_by_page(RenderKind::Markdown))
     }
 
     fn render_by_page(&self, kind: RenderKind) -> BTreeMap<usize, String> {
@@ -560,7 +515,8 @@ enum RenderKind {
     Markdown,
 }
 
-fn decoder_for(format: Format) -> IdpResult<Box<dyn FormatDecoder>> {
+/// The decoder of a format, or an error when it was left out at compile time.
+pub fn decoder_for(format: Format) -> IdpResult<Box<dyn FormatDecoder>> {
     match format {
         #[cfg(feature = "pdf")]
         Format::Pdf => Ok(Box::new(PdfDecoder)),
@@ -592,14 +548,6 @@ fn decoder_for(format: Format) -> IdpResult<Box<dyn FormatDecoder>> {
     }
 }
 
-fn metadata_for(format: Format, data: &[u8]) -> IdpResult<DocumentMetadata> {
-    decoder_for(format)?.metadata(data)
-}
-
-fn decode_for(format: Format, data: Vec<u8>) -> IdpResult<DecodeResult> {
-    decoder_for(format)?.decode(data)
-}
-
 /// Render PDF text / markdown per page using the char-level spatial pipeline.
 ///
 /// Gated on the `pdf` feature ; the dispatch in `render_by_page` returns
@@ -607,25 +555,16 @@ fn decode_for(format: Format, data: Vec<u8>) -> IdpResult<DecodeResult> {
 /// already errors out earlier via `decoder_for`).
 #[cfg(feature = "pdf")]
 fn render_pdf_by_page(data: &[u8], kind: RenderKind) -> BTreeMap<usize, String> {
-    let mut out = BTreeMap::new();
-    match kind {
-        RenderKind::Text => {
-            let pages = spatial::render_from_bytes(data, &spatial::SpatialConfig::default());
-            for page in pages {
-                // page_number is 0-based inside the spatial renderer.
-                let joined = page.lines.join("\n");
-                out.insert(page.page_number as usize + 1, joined);
-            }
-        }
-        RenderKind::Markdown => {
-            let pages = md_render::render_from_bytes(data, &md_render::MarkdownConfig::default());
-            for page in pages {
-                let joined = page.lines.join("\n");
-                out.insert(page.page_number as usize + 1, joined);
-            }
-        }
-    }
-    out
+    let pages = match kind {
+        RenderKind::Text => spatial::render_from_bytes(data, &Default::default()),
+        RenderKind::Markdown => md_render::render_from_bytes(data, &Default::default()),
+    };
+    pages
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|page| !page.lines.is_empty())
+        .map(|page| (page.page_number as usize + 1, page.lines.join("\n")))
+        .collect()
 }
 
 /// Render DOCX / XLSX per page, keyed by 1-based page number.

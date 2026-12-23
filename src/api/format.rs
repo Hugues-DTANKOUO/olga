@@ -10,6 +10,7 @@
 
 #[cfg(any(feature = "docx", feature = "xlsx"))]
 use std::io::Cursor;
+use std::path::Path;
 
 use crate::error::{IdpError, IdpResult};
 use crate::model::DocumentFormat;
@@ -23,7 +24,8 @@ pub type Format = DocumentFormat;
 /// Detect the format of a byte slice using magic-byte sniffing.
 ///
 /// Supported signatures:
-/// - `%PDF-` → [`Format::Pdf`]
+/// - `%PDF-` → [`Format::Pdf`], also after up to 1 KiB of leading bytes, which
+///   PDF viewers accept as well
 /// - `PK\x03\x04` (ZIP) with a `word/` entry → [`Format::Docx`]
 /// - `PK\x03\x04` (ZIP) with an `xl/` entry → [`Format::Xlsx`]
 /// - first kilobytes contain `<!doctype html` or `<html` (case-insensitive)
@@ -62,6 +64,10 @@ pub fn detect_format(data: &[u8]) -> IdpResult<Format> {
     // --- HTML heuristic on a preview prefix (case-insensitive, byte-level). ---
     if looks_like_html(data) {
         return Ok(Format::Html);
+    }
+
+    if windows_contains(&data[..data.len().min(1024)], b"%PDF-") {
+        return Ok(Format::Pdf);
     }
 
     Err(IdpError::UnsupportedFormat(
@@ -129,10 +135,21 @@ fn windows_contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+/// The format of a file: that of its content, or the one its extension names
+/// when the content has no known signature.
+pub fn detect_file_format(data: &[u8], path: &Path) -> IdpResult<Format> {
+    detect_format(data).or_else(|unknown| {
+        match path.extension().and_then(|extension| extension.to_str()) {
+            Some(extension) => format_from_extension(extension),
+            None => Err(unknown),
+        }
+    })
+}
+
 /// Detect a format from a filesystem extension string (e.g., "pdf", "docx").
 ///
 /// Accepts common aliases: `docm` → DOCX, `xls` → XLSX, `htm` → HTML.
-pub(crate) fn format_from_extension(ext: &str) -> IdpResult<Format> {
+fn format_from_extension(ext: &str) -> IdpResult<Format> {
     match ext.to_lowercase().as_str() {
         "pdf" => Ok(Format::Pdf),
         "docx" | "docm" => Ok(Format::Docx),

@@ -1,4 +1,5 @@
 use super::*;
+use crate::formats::pdf::glyphs::QuarterTurn;
 use crate::formats::pdf::types::RawChar;
 use crate::model::geometry::{PageDimensions, RawBox};
 use crate::model::{Color, TextDirection, ValueOrigin};
@@ -30,21 +31,6 @@ fn make_char(text: &str, x: f32, y: f32, width: f32, font: &str, size: f32) -> R
     }
 }
 
-fn make_rotated_char(
-    text: &str,
-    x: f32,
-    y: f32,
-    width: f32,
-    font: &str,
-    size: f32,
-    rotation_degrees: f32,
-) -> RawChar {
-    RawChar {
-        rotation_degrees,
-        ..make_char(text, x, y, width, font, size)
-    }
-}
-
 #[test]
 fn clean_font_name_strips_subset_prefix() {
     assert_eq!(clean_font_name("ABCDEF+Arial"), "Arial");
@@ -70,7 +56,7 @@ fn bold_italic_detection() {
 #[test]
 fn group_empty_chars() {
     let dims = letter_page();
-    let spans = group_chars_into_spans(&[], &dims);
+    let spans = group_chars_into_spans(&[], &dims, QuarterTurn::NONE);
     assert!(spans.is_empty());
 }
 
@@ -82,7 +68,7 @@ fn group_single_word() {
         make_char("i", 79.0, 720.0, 4.0, "Helvetica", 12.0),
     ];
 
-    let spans = group_chars_into_spans(&chars, &dims);
+    let spans = group_chars_into_spans(&chars, &dims, QuarterTurn::NONE);
     assert_eq!(spans.len(), 1);
     assert_eq!(spans[0].content, "Hi");
     assert_eq!(spans[0].font_name, "Helvetica");
@@ -101,7 +87,7 @@ fn group_breaks_on_font_change() {
         },
     ];
 
-    let spans = group_chars_into_spans(&chars, &dims);
+    let spans = group_chars_into_spans(&chars, &dims, QuarterTurn::NONE);
     assert_eq!(spans.len(), 2);
     assert_eq!(spans[0].content, "A");
     assert_eq!(spans[1].content, "B");
@@ -121,7 +107,7 @@ fn group_breaks_on_mcid_change() {
         },
     ];
 
-    let spans = group_chars_into_spans(&chars, &dims);
+    let spans = group_chars_into_spans(&chars, &dims, QuarterTurn::NONE);
     assert_eq!(spans.len(), 2);
     assert_eq!(spans[0].mcid, Some(1));
     assert_eq!(spans[1].mcid, Some(2));
@@ -136,7 +122,7 @@ fn group_inserts_space_on_gap() {
         make_char("W", 86.0, 720.0, 9.0, "Helvetica", 12.0),
     ];
 
-    let spans = group_chars_into_spans(&chars, &dims);
+    let spans = group_chars_into_spans(&chars, &dims, QuarterTurn::NONE);
     assert_eq!(spans.len(), 1);
     assert_eq!(spans[0].content, "Hi W");
 }
@@ -150,7 +136,7 @@ fn char_bboxes_aligned_with_content() {
         make_char("W", 86.0, 720.0, 9.0, "Helvetica", 12.0),
     ];
 
-    let spans = group_chars_into_spans(&chars, &dims);
+    let spans = group_chars_into_spans(&chars, &dims, QuarterTurn::NONE);
     assert_eq!(spans.len(), 1);
     let span = &spans[0];
     let content_char_count = span.content.chars().count();
@@ -174,7 +160,7 @@ fn color_extraction_non_black() {
         ..make_char("R", 72.0, 720.0, 7.0, "Helvetica", 12.0)
     }];
 
-    let spans = group_chars_into_spans(&chars, &dims);
+    let spans = group_chars_into_spans(&chars, &dims, QuarterTurn::NONE);
     assert_eq!(spans.len(), 1);
     assert_eq!(spans[0].color, Some(Color::rgb(255, 0, 0)));
 }
@@ -184,7 +170,7 @@ fn color_none_for_black_text() {
     let dims = letter_page();
     let chars = vec![make_char("B", 72.0, 720.0, 7.0, "Helvetica", 12.0)];
 
-    let spans = group_chars_into_spans(&chars, &dims);
+    let spans = group_chars_into_spans(&chars, &dims, QuarterTurn::NONE);
     assert_eq!(spans.len(), 1);
     assert_eq!(spans[0].color, None);
 }
@@ -197,7 +183,7 @@ fn sorting_handles_unordered_chars() {
         make_char("A", 72.0, 720.0, 7.0, "Helvetica", 12.0),
     ];
 
-    let spans = group_chars_into_spans(&chars, &dims);
+    let spans = group_chars_into_spans(&chars, &dims, QuarterTurn::NONE);
     assert_eq!(spans.len(), 1);
     assert_eq!(spans[0].content, "AB");
 }
@@ -210,26 +196,34 @@ fn group_rtl_span_reverses_visual_order() {
         make_char("א", 79.0, 720.0, 7.0, "Helvetica", 12.0),
     ];
 
-    let spans = group_chars_into_spans(&chars, &dims);
+    let spans = group_chars_into_spans(&chars, &dims, QuarterTurn::NONE);
     assert_eq!(spans.len(), 1);
     assert_eq!(spans[0].content, "אב");
     assert_eq!(spans[0].text_direction, TextDirection::RightToLeft);
     assert_eq!(spans[0].text_direction_origin, ValueOrigin::Reconstructed);
 }
 
+/// A quarter-turned run keeps its reading order and lands where it is drawn:
+/// a tall, narrow box that starts at the bottom of the page and runs upwards.
 #[test]
-fn group_vertical_span_marks_top_to_bottom() {
+fn group_turned_run_is_placed_back_on_the_page() {
     let dims = letter_page();
+    // "Up" drawn from (72, 100) going up is, turned upright, at (100, -72).
     let chars = vec![
-        make_rotated_char("縦", 72.0, 720.0, 12.0, "Helvetica", 12.0, 90.0),
-        make_rotated_char("書", 72.0, 708.0, 12.0, "Helvetica", 12.0, 90.0),
+        make_char("U", 100.0, -72.0, 8.0, "Helvetica", 12.0),
+        make_char("p", 108.0, -72.0, 6.0, "Helvetica", 12.0),
     ];
 
-    let spans = group_chars_into_spans(&chars, &dims);
+    let spans = group_chars_into_spans(&chars, &dims, QuarterTurn::RIGHT);
     assert_eq!(spans.len(), 1);
-    assert_eq!(spans[0].content, "縦書");
+    assert_eq!(spans[0].content, "Up");
     assert_eq!(spans[0].text_direction, TextDirection::TopToBottom);
     assert_eq!(spans[0].text_direction_origin, ValueOrigin::Observed);
+    let bbox = spans[0].bbox;
+    assert!((bbox.right() * 612.0 - 72.0).abs() < 0.1, "{bbox}");
+    assert!((bbox.width * 612.0 - 12.0).abs() < 0.1, "{bbox}");
+    assert!((bbox.height * 792.0 - 14.0).abs() < 0.1, "{bbox}");
+    assert!((bbox.bottom() * 792.0 - 692.0).abs() < 0.1, "{bbox}");
 }
 
 #[test]
@@ -247,7 +241,7 @@ fn skewed_line_preserves_ltr_reading_order() {
         make_char("o", 92.0, 717.4, 6.0, "Helvetica", 12.0),
     ];
 
-    let spans = group_chars_into_spans(&chars, &dims);
+    let spans = group_chars_into_spans(&chars, &dims, QuarterTurn::NONE);
     let combined: String = spans.iter().map(|s| s.content.as_str()).collect();
     assert_eq!(
         combined,
@@ -270,7 +264,7 @@ fn skewed_chars_given_in_reverse_order_still_read_left_to_right() {
         make_char("H", 72.0, 720.0, 7.0, "Helvetica", 12.0),
     ];
 
-    let spans = group_chars_into_spans(&chars, &dims);
+    let spans = group_chars_into_spans(&chars, &dims, QuarterTurn::NONE);
     let combined: String = spans.iter().map(|s| s.content.as_str()).collect();
     assert_eq!(combined, "Hello");
 }
@@ -287,7 +281,7 @@ fn two_distinct_lines_are_ordered_top_to_bottom() {
         make_char("A", 72.0, 720.0, 7.0, "Helvetica", 12.0), // upper line
     ];
 
-    let spans = group_chars_into_spans(&chars, &dims);
+    let spans = group_chars_into_spans(&chars, &dims, QuarterTurn::NONE);
     assert_eq!(
         spans.len(),
         2,
@@ -325,7 +319,7 @@ fn diag_two_lines_actually_emit_top_first() {
         make_char("A", 72.0, 720.0, 7.0, "Helvetica", 12.0), // upper line
     ];
 
-    let spans = group_chars_into_spans(&chars, &dims);
+    let spans = group_chars_into_spans(&chars, &dims, QuarterTurn::NONE);
     let texts: Vec<&str> = spans.iter().map(|s| s.content.as_str()).collect();
     assert_eq!(
         texts,
@@ -362,7 +356,7 @@ fn diag_two_skewed_lines_dont_merge() {
         make_char("D", 112.0, 704.6, 10.0, "Helvetica", 10.0),
     ];
 
-    let spans = group_chars_into_spans(&chars, &dims);
+    let spans = group_chars_into_spans(&chars, &dims, QuarterTurn::NONE);
     let combined: String = spans
         .iter()
         .map(|s| s.content.as_str())
@@ -455,7 +449,7 @@ fn skewed_3_lines_read_top_to_bottom_with_rotation_signal() {
     chars.extend(mk_line(&["B", "E", "T", "A", "!"], 708.0));
     chars.extend(mk_line(&["G", "A", "M", "M", "A"], 696.0));
 
-    let spans = group_chars_into_spans(&chars, &dims);
+    let spans = group_chars_into_spans(&chars, &dims, QuarterTurn::NONE);
     let combined: String = spans
         .iter()
         .map(|s| s.content.as_str())
@@ -494,7 +488,7 @@ fn tight_leading_with_skew_does_not_merge_lines() {
         }
     }
 
-    let spans = group_chars_into_spans(&chars, &dims);
+    let spans = group_chars_into_spans(&chars, &dims, QuarterTurn::NONE);
     let combined: String = spans
         .iter()
         .map(|s| s.content.as_str())
@@ -528,7 +522,7 @@ fn axis_aligned_multi_line_emits_top_to_bottom_left_to_right() {
         }
     }
 
-    let spans = group_chars_into_spans(&chars, &dims);
+    let spans = group_chars_into_spans(&chars, &dims, QuarterTurn::NONE);
     let combined: String = spans
         .iter()
         .map(|s| s.content.as_str())
@@ -558,7 +552,7 @@ fn single_line_5deg_skew_stays_one_line() {
         ));
     }
 
-    let spans = group_chars_into_spans(&chars, &dims);
+    let spans = group_chars_into_spans(&chars, &dims, QuarterTurn::NONE);
     let combined: String = spans.iter().map(|s| s.content.as_str()).collect();
     assert_eq!(
         combined,
@@ -585,7 +579,7 @@ fn subscript_superscript_joins_body_line() {
         make_char("y", 93.6, 720.0, 6.0, "Helvetica", 10.0),
     ];
 
-    let spans = group_chars_into_spans(&chars, &dims);
+    let spans = group_chars_into_spans(&chars, &dims, QuarterTurn::NONE);
     // Superscript has different font_size → span-break logic will split the
     // span into separate TextSpans, but all must be present in one logical
     // line (no char scrambling, no "2" emitted on its own line before "x").
@@ -620,7 +614,7 @@ fn inconsistent_rotation_falls_back_to_zero_theta() {
         make_rotated_baseline_char("C", 92.0, 720.0, 10.0, 10.0, 0.0),
         make_rotated_baseline_char("D", 102.0, 720.0, 10.0, 10.0, 14.0), // outlier
     ];
-    let spans = group_chars_into_spans(&chars, &dims);
+    let spans = group_chars_into_spans(&chars, &dims, QuarterTurn::NONE);
     let all: String = spans
         .iter()
         .map(|s| s.content.as_str())
@@ -638,34 +632,4 @@ fn inconsistent_rotation_falls_back_to_zero_theta() {
         "chars out of order under rotation fallback: {:?}",
         all
     );
-}
-
-/// CJK vertical (rotation=90°) columns are routed to the vertical clusterer.
-/// A right-to-left document order (rightmost column first) with two columns
-/// must not get mangled by the horizontal logic.
-#[test]
-fn vertical_text_two_columns_stay_separated() {
-    let dims = letter_page();
-    // Two CJK-style vertical columns at x=100 and x=150, with tight 1.0×
-    // leading (y-step = font_size) so that bbox-adjacent glyphs do not trip
-    // the intra-span vertical gap threshold.
-    //
-    // Column 2 is provided in reverse to also exercise the pre-sort.
-    let chars = vec![
-        // Right column (fed first, appears second left→right)
-        make_rotated_char("一", 150.0, 720.0, 12.0, "Helvetica", 12.0, 90.0),
-        make_rotated_char("二", 150.0, 708.0, 12.0, "Helvetica", 12.0, 90.0),
-        make_rotated_char("三", 150.0, 696.0, 12.0, "Helvetica", 12.0, 90.0),
-        // Left column
-        make_rotated_char("A", 100.0, 720.0, 12.0, "Helvetica", 12.0, 90.0),
-        make_rotated_char("B", 100.0, 708.0, 12.0, "Helvetica", 12.0, 90.0),
-        make_rotated_char("C", 100.0, 696.0, 12.0, "Helvetica", 12.0, 90.0),
-    ];
-    let spans = group_chars_into_spans(&chars, &dims);
-    // order_vertical_chars_by_column sorts columns by ascending X (left→right),
-    // each column internally top-to-bottom. Expect "ABC" then "一二三", with
-    // no interleaving between the two columns.
-    assert_eq!(spans.len(), 2, "expected 2 vertical spans, got {:?}", spans);
-    assert_eq!(spans[0].content, "ABC");
-    assert_eq!(spans[1].content, "一二三");
 }

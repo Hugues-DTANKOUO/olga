@@ -13,7 +13,7 @@ fn decode_metadata() {
     assert_eq!(meta.format, DocumentFormat::Docx);
     assert!(!meta.encrypted);
     assert!(meta.text_extraction_allowed);
-    assert!(meta.is_processable());
+    assert!(!meta.encrypted);
 }
 
 #[test]

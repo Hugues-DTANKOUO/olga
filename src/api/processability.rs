@@ -1,7 +1,7 @@
 //! Processability — a health-check report for a document.
 //!
 //! `Document::processability()` consolidates the signals the engine already
-//! emits (encryption flag, decoder warnings, structure-engine heuristics,
+//! emits (decoder warnings, structure-engine heuristics,
 //! content coverage) into one actionable report. Consumers who want to
 //! decide "is this input worth sending to LLM extraction?" can look at a
 //! single [`Health`] verdict or drill into the list of blockers and
@@ -10,8 +10,8 @@
 //! # Severity model
 //!
 //! - **[`Health::Blocked`]** — at least one issue would prevent a useful
-//!   downstream result. Today that's encryption without extraction rights,
-//!   or a document that decoded to zero pages of text.
+//!   downstream result. Today that's a failed decode, or a document that
+//!   decoded to zero pages of text.
 //! - **[`Health::Degraded`]** — the document processed, but decoding
 //!   lowered fidelity. Heuristic structure, approximate pagination, and
 //!   recoverable warnings all land here.
@@ -51,8 +51,6 @@ pub enum Health {
 /// most once per report, with a `count` when appropriate.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum HealthIssue {
-    /// The document is encrypted and extraction is not allowed.
-    Encrypted,
     /// Decoding finished but produced zero pages of visible text.
     EmptyContent,
     /// The engine could not complete structuring — typically a downstream
@@ -98,10 +96,8 @@ pub struct Processability {
     pub health: Health,
     /// `true` when nothing in `blockers` would prevent processing.
     ///
-    /// This is a richer version of
-    /// [`DocumentMetadata::is_processable`] that also considers decoder
-    /// outcomes (an encrypted document is not processable; so is a
-    /// document whose decoder ran but produced zero text).
+    /// A document whose decoder ran but produced no text is not processable.
+    /// One that needs a password never gets this far: opening it fails.
     pub is_processable: bool,
     /// Issues that prevent the document from being processed usefully.
     pub blockers: Vec<HealthIssue>,
@@ -136,20 +132,6 @@ impl Processability {
 // Computation
 // ---------------------------------------------------------------------------
 
-/// Build a [`Processability`] report when the document is encrypted / not
-/// processable at the metadata level. No decode is needed.
-pub(crate) fn from_blocked_metadata(metadata: &DocumentMetadata) -> Processability {
-    Processability {
-        health: Health::Blocked,
-        is_processable: false,
-        blockers: vec![HealthIssue::Encrypted],
-        degradations: Vec::new(),
-        pages_total: metadata.page_count,
-        pages_with_content: 0,
-        warning_count: 0,
-    }
-}
-
 /// Build a [`Processability`] report when decoding / structuring failed
 /// after metadata had said the document was processable. Treat as blocked.
 pub(crate) fn from_decode_failure(metadata: &DocumentMetadata) -> Processability {
@@ -175,8 +157,7 @@ pub(crate) struct Inputs<'a> {
 /// Build a full [`Processability`] report.
 ///
 /// Assumes the caller has already run decode + structure successfully (i.e.
-/// we're past the early-return paths in `from_blocked_metadata` and
-/// `from_decode_failure`).
+/// we're past the early return through `from_decode_failure`).
 pub(crate) fn from_inputs(inputs: Inputs<'_>) -> Processability {
     let Inputs {
         metadata,

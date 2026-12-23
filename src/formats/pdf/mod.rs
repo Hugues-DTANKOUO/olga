@@ -21,27 +21,30 @@
 //! - Out of scope: scanned (image-only) PDFs, cross-page structure recovery,
 //!   and full multi-column reading order reconstruction for untagged PDFs.
 
-mod annotations;
+pub(crate) mod annotations;
 mod artifact_image;
 mod artifact_risk;
 mod artifact_text;
+pub(crate) mod bidi;
 mod decode;
+mod forms;
+pub(crate) mod glyphs;
+pub(crate) mod guard;
 mod language;
 mod marked_content;
 pub(crate) mod metadata;
 pub(crate) mod pages;
 mod paths;
-mod resources;
+pub(crate) mod resources;
 pub(crate) mod tagged;
 pub(crate) mod types;
 
-use pdf_oxide::PdfDocument;
-
-use crate::error::{IdpError, IdpResult};
+use crate::error::IdpResult;
 use crate::model::DocumentMetadata;
 use crate::traits::{DecodeResult, FormatDecoder};
 
 use decode::decode_pdf;
+use guard::guarded;
 
 const PDF_EXTENSIONS: &[&str] = &["pdf"];
 
@@ -62,21 +65,23 @@ impl FormatDecoder for PdfDecoder {
     }
 
     fn metadata(&self, data: &[u8]) -> IdpResult<DocumentMetadata> {
-        let mut doc = PdfDocument::from_bytes(data.to_vec())
-            .map_err(|e| IdpError::UnsupportedFormat(format!("Failed to open PDF: {}", e)))?;
-
-        let page_count = doc.page_count().map_err(|e| IdpError::Decode {
-            context: "PDF metadata".into(),
-            message: format!("Failed to get page count: {}", e),
-        })?;
-
-        let mut warnings = Vec::new();
-        let meta = metadata::extract_doc_metadata(&mut doc, data.len(), page_count, &mut warnings);
-        Ok(meta)
+        guarded(|| {
+            let doc = metadata::open(data.to_vec())?;
+            // The decoder reports the same warnings, attached to its result.
+            let mut warnings = Vec::new();
+            let page_dimensions = (0..metadata::page_count(&doc)?)
+                .map(|page_idx| metadata::extract_page_dims(&doc, page_idx, &mut warnings))
+                .collect();
+            Ok(metadata::document_metadata(
+                &doc,
+                data.len(),
+                page_dimensions,
+            ))
+        })
     }
 
     fn decode(&self, data: Vec<u8>) -> IdpResult<DecodeResult> {
-        decode_pdf(data)
+        guarded(|| decode_pdf(data))
     }
 }
 

@@ -1,23 +1,23 @@
 use pdf_oxide::PdfDocument;
 use pdf_oxide::elements::PathContent;
+use pdf_oxide::object::Object;
 
-use crate::error::Warning;
+use crate::error::{Warning, WarningKind};
 use crate::model::{PageDimensions, Primitive};
 
 use super::super::artifact_risk::ArtifactRiskCollector;
 use super::super::pages::paths_to_primitives;
 use super::super::paths::{convert_paths, filter_artifact_paths, scan_page_artifact_paths};
-use super::super::resources::CachedPageData;
 use super::super::tagged::TaggedPdfContext;
 use super::super::types::RawPath;
 
 pub(super) struct PagePathDecodeContext<'a> {
-    pub doc: &'a mut PdfDocument,
+    pub doc: &'a PdfDocument,
     pub page_idx: usize,
     pub page_num: u32,
     pub page_dims: &'a PageDimensions,
     pub tagged_context: &'a TaggedPdfContext,
-    pub cached_page: Option<&'a CachedPageData>,
+    pub resources: &'a Object,
     pub artifact_risk: &'a mut ArtifactRiskCollector,
     pub source_order: &'a mut u64,
     pub warnings: &'a mut Vec<Warning>,
@@ -31,61 +31,39 @@ pub(super) fn extract_page_paths(ctx: PagePathDecodeContext<'_>) {
         page_num,
         page_dims,
         tagged_context,
-        cached_page,
+        resources,
         artifact_risk,
         source_order,
         warnings,
         primitives,
     } = ctx;
 
-    let cached_res = cached_page.map(|p| &p.resources);
-    let artifact_paths = scan_page_artifact_paths(doc, page_idx, warnings, cached_res);
+    let artifact_paths = scan_page_artifact_paths(doc, page_num, resources, warnings);
 
-    let raw_paths_from_extract = match doc.extract_paths(page_idx) {
-        Ok(paths) => {
-            let converted = convert_paths(&paths, page_num, warnings);
-            filter_artifact_paths(converted, artifact_paths.as_deref(), page_num, warnings)
-        }
-        Err(_) => Vec::new(),
-    };
+    let paths = doc.extract_paths(page_idx).unwrap_or_else(|err| {
+        warnings.push(Warning {
+            kind: WarningKind::PartialExtraction,
+            message: format!("Failed to extract vector paths on this page: {err}"),
+            page: Some(page_num),
+        });
+        Vec::new()
+    });
+    let raw_paths_from_extract = filter_artifact_paths(
+        convert_paths(&paths, page_num, warnings),
+        artifact_paths.as_deref(),
+        page_num,
+        warnings,
+    );
 
-    let mut extra_raw_paths = Vec::new();
-    if let Ok(rects) = doc.extract_rects(page_idx) {
-        for rect in &rects {
-            let b = &rect.bbox;
-            let (sr, sg, sb) = extract_stroke_color_from_path(rect);
-            let (fr, fg, fb) = extract_fill_color_from_path(rect);
-            extra_raw_paths.push(RawPath::Rect {
-                x: b.x,
-                y: b.y,
-                width: b.width,
-                height: b.height,
-                fill_r: fr,
-                fill_g: fg,
-                fill_b: fb,
-                stroke_r: sr,
-                stroke_g: sg,
-                stroke_b: sb,
-                stroke_thickness: rect.stroke_width,
-            });
-        }
-    }
-    if let Ok(lines) = doc.extract_lines(page_idx) {
-        for line in &lines {
-            let b = &line.bbox;
-            let (sr, sg, sb) = extract_stroke_color_from_path(line);
-            extra_raw_paths.push(RawPath::Line {
-                x0: b.x,
-                y0: b.y,
-                x1: b.x + b.width,
-                y1: b.y + b.height,
-                thickness: line.stroke_width,
-                color_r: sr.unwrap_or(0),
-                color_g: sg.unwrap_or(0),
-                color_b: sb.unwrap_or(0),
-            });
-        }
-    }
+    let rects = paths
+        .iter()
+        .filter(|path| path.is_rectangle())
+        .map(rect_path);
+    let lines = paths
+        .iter()
+        .filter(|path| path.is_straight_line())
+        .map(line_path);
+    let extra_raw_paths = rects.chain(lines).collect();
 
     let merged = merge_raw_paths(raw_paths_from_extract, extra_raw_paths);
 
@@ -105,6 +83,40 @@ pub(super) fn extract_page_paths(ctx: PagePathDecodeContext<'_>) {
         warnings,
         primitives,
     );
+}
+
+fn rect_path(rect: &PathContent) -> RawPath {
+    let b = &rect.bbox;
+    let (stroke_r, stroke_g, stroke_b) = extract_stroke_color_from_path(rect);
+    let (fill_r, fill_g, fill_b) = extract_fill_color_from_path(rect);
+    RawPath::Rect {
+        x: b.x,
+        y: b.y,
+        width: b.width,
+        height: b.height,
+        fill_r,
+        fill_g,
+        fill_b,
+        stroke_r,
+        stroke_g,
+        stroke_b,
+        stroke_thickness: rect.stroke_width,
+    }
+}
+
+fn line_path(line: &PathContent) -> RawPath {
+    let b = &line.bbox;
+    let (r, g, blue) = extract_stroke_color_from_path(line);
+    RawPath::Line {
+        x0: b.x,
+        y0: b.y,
+        x1: b.x + b.width,
+        y1: b.y + b.height,
+        thickness: line.stroke_width,
+        color_r: r.unwrap_or(0),
+        color_g: g.unwrap_or(0),
+        color_b: blue.unwrap_or(0),
+    }
 }
 
 fn extract_stroke_color_from_path(path: &PathContent) -> (Option<u8>, Option<u8>, Option<u8>) {

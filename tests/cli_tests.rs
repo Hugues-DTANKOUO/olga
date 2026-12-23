@@ -5,6 +5,8 @@
 //! status. These tests cover Brick E — the `inspect` / `search` / `pages`
 //! subcommands — and keep the default `olga <file>` processing path unbroken.
 
+mod support;
+
 use std::path::PathBuf;
 
 use assert_cmd::Command;
@@ -239,4 +241,125 @@ fn default_process_command_still_produces_json() {
     let json: Value = serde_json::from_str(&stdout).expect("default output must be JSON");
     // The default payload carries the structure tree, not the Brick E shape.
     assert!(json.is_object() || json.is_array());
+}
+
+// ---------------------------------------------------------------------------
+// options every command shares
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "pdf")]
+fn report() -> String {
+    corpus("pdf/structured_report.pdf").display().to_string()
+}
+
+#[cfg(feature = "pdf")]
+#[test]
+fn output_file_is_honoured_by_every_command() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let report = report();
+    let commands: [&[&str]; 4] = [
+        &["inspect", &report],
+        &["search", &report, "the"],
+        &["pages", &report],
+        &["pages", &report, "--page", "1"],
+    ];
+    for (index, command) in commands.iter().enumerate() {
+        let file = dir.join(format!("result-{index}"));
+        let _ = std::fs::remove_file(&file);
+        let output = Command::cargo_bin("olga")
+            .unwrap()
+            .args(*command)
+            .arg("-o")
+            .arg(&file)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{command:?}");
+        assert!(output.stdout.is_empty(), "{command:?}");
+        assert!(!std::fs::read(&file).unwrap().is_empty(), "{command:?}");
+    }
+}
+
+#[cfg(feature = "pdf")]
+#[test]
+fn an_unknown_format_is_refused_by_every_command() {
+    let report = report();
+    for command in [&["pages", &report][..], &["inspect", &report], &[&report]] {
+        let output = Command::cargo_bin("olga")
+            .unwrap()
+            .args(command)
+            .args(["--format", "foo"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{command:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("unknown format 'foo'"));
+    }
+}
+
+#[cfg(feature = "pdf")]
+#[test]
+fn diagnostics_have_no_colour_outside_a_terminal() {
+    let output = Command::cargo_bin("olga")
+        .unwrap()
+        .arg(report())
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("Done"), "{stderr}");
+    assert!(!stderr.contains('\x1b'), "{stderr:?}");
+}
+
+#[cfg(all(feature = "pdf", unix))]
+#[test]
+fn a_reader_that_stops_early_is_not_an_error() {
+    use std::process::{Command, Stdio};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_olga"))
+        .args(["pages", &report()])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{:?}", output.status);
+    assert!(output.stderr.is_empty());
+}
+
+#[cfg(feature = "pdf")]
+#[test]
+fn a_scan_is_reported_and_its_pages_are_counted() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let write = |name: &str, contents: [&str; 3]| {
+        let path = dir.join(name);
+        let pdf = contents
+            .iter()
+            .fold(support::pdf::Pdf::new(), |pdf, content| {
+                pdf.page("", content)
+            });
+        std::fs::write(&path, pdf.build()).unwrap();
+        path
+    };
+    let run = |path: &PathBuf| {
+        let output = Command::cargo_bin("olga")
+            .unwrap()
+            .arg(path)
+            .args(["-f", "text"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        (
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+
+    let (stdout, stderr) = run(&write("scan", ["", "", ""]));
+    assert_eq!(stdout.trim(), "");
+    assert!(stderr.contains("3 pages"), "{stderr}");
+    assert!(stderr.contains("3 of 3 pages hold no text"), "{stderr}");
+
+    let text = support::pdf::text_at(72.0, 700.0, "Second");
+    let (stdout, stderr) = run(&write("mixed", ["", &text, ""]));
+    assert_eq!(stdout, "\n--- page 2 ---\n\nSecond\n\n--- page 3 ---\n\n");
+    assert!(stderr.contains("2 of 3 pages hold no text"), "{stderr}");
 }

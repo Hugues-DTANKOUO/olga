@@ -12,6 +12,17 @@
 //! - We first verify our PDF builders produce valid PDFs (`parseable` tests),
 //!   then test decoder behavior on those valid PDFs.
 
+mod support;
+
+#[path = "pdf/geometry.rs"]
+mod geometry;
+#[path = "pdf/opening.rs"]
+mod opening;
+#[path = "pdf/reading.rs"]
+mod reading;
+#[path = "pdf/safety.rs"]
+mod safety;
+
 use olga::formats::pdf::PdfDecoder;
 use olga::model::*;
 use olga::traits::FormatDecoder;

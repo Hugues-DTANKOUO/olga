@@ -1,17 +1,17 @@
 use pdf_oxide::PdfDocument;
-use pdf_oxide::layout::FontWeight;
-use pdf_oxide::layout::TextSpan as LayoutTextSpan;
+use pdf_oxide::layout::{FontWeight, TextChar};
 
 use crate::error::{Warning, WarningKind};
 use crate::model::*;
 use crate::pipeline::PrimitiveSink;
 
 use super::super::artifact_text::{TextArtifactRule, suppress_artifact_text_spans};
+use super::super::glyphs::page_glyphs;
 use super::super::language::harmonize_text_direction_with_language;
 use super::super::pages::{
     clean_font_name, group_chars_into_spans, is_bold_font, is_italic_font, is_non_bold_font,
-    layout_spans_to_text_spans, reorder_spans_by_lines,
 };
+use super::super::resources::PageObjects;
 use super::super::tagged::{
     TaggedPdfContext, TaggedTextApplicationResult, TaggedTextSpan,
     apply_tagged_structure_to_text_spans,
@@ -19,14 +19,13 @@ use super::super::tagged::{
 use super::super::types::{RawChar, TextSpan};
 
 pub(super) struct PageTextDecodeContext<'a> {
-    pub doc: &'a mut PdfDocument,
-    pub page_idx: usize,
+    pub doc: &'a PdfDocument,
     pub page_num: u32,
+    pub page: &'a PageObjects,
     pub page_dims: &'a PageDimensions,
     pub declared_document_lang: Option<&'a String>,
     pub tagged_context: &'a TaggedPdfContext,
     pub artifact_rules: Option<&'a [TextArtifactRule]>,
-    pub cached_page0_spans: &'a mut Option<Vec<LayoutTextSpan>>,
     pub source_order: &'a mut u64,
     pub warnings: &'a mut Vec<Warning>,
     pub primitives: &'a mut Vec<Primitive>,
@@ -36,131 +35,109 @@ pub(super) struct PageTextDecodeContext<'a> {
 pub(super) fn extract_page_text(ctx: PageTextDecodeContext<'_>) {
     let PageTextDecodeContext {
         doc,
-        page_idx,
         page_num,
+        page,
         page_dims,
         declared_document_lang,
         tagged_context,
         artifact_rules,
-        cached_page0_spans,
         source_order,
         warnings,
         primitives,
         extracted_document_chars,
     } = ctx;
 
-    let use_spans = page_idx == 0;
-    let layout_spans_opt: Option<Vec<TextSpan>> = if use_spans {
-        let raw_spans = if page_idx == 0 {
-            cached_page0_spans
-                .take()
-                .or_else(|| doc.extract_spans(page_idx).ok())
-        } else {
-            doc.extract_spans(page_idx).ok()
-        };
-        match raw_spans {
-            Some(ls) if !ls.is_empty() => {
-                let s = layout_spans_to_text_spans(ls, page_dims);
-                if s.is_empty() {
-                    None
-                } else {
-                    // Reorder by visual line clustering so skewed scans (where
-                    // pdf_oxide can emit spans right-to-left along a tilted
-                    // baseline) read top-to-bottom, left-to-right.
-                    Some(reorder_spans_by_lines(s))
-                }
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
-
-    if let Some(spans) = layout_spans_opt {
-        extracted_document_chars.extend(spans.iter().flat_map(|s| s.content.chars()));
-        let tagged_result =
-            build_tagged_text_result(spans, page_num, tagged_context, artifact_rules, warnings);
-        emit_tagged_text_primitives(
-            tagged_result,
-            page_num,
-            declared_document_lang,
-            source_order,
-            warnings,
-            primitives,
-        );
-        return;
-    }
-
-    match doc.extract_chars(page_idx) {
-        Ok(chars) => {
-            let raw_chars: Vec<RawChar> = chars
-                .iter()
-                .filter_map(|ch| {
-                    let c = ch.char;
-                    if c.is_control() && c != '\n' && c != '\t' {
-                        return None;
-                    }
-
-                    let font_name = clean_font_name(&ch.font_name);
-                    let bold_from_name = is_bold_font(&ch.font_name);
-                    let bold_from_weight = matches!(
-                        ch.font_weight,
-                        FontWeight::Bold | FontWeight::ExtraBold | FontWeight::Black
-                    );
-                    let name_says_not_bold = is_non_bold_font(&ch.font_name);
-                    let is_bold = if name_says_not_bold {
-                        false
-                    } else {
-                        bold_from_name || bold_from_weight
-                    };
-                    let is_italic = is_italic_font(&ch.font_name) || ch.is_italic;
-
-                    Some(RawChar {
-                        text: c,
-                        raw_x: ch.bbox.x,
-                        raw_y: ch.bbox.y,
-                        raw_width: ch.bbox.width,
-                        raw_height: ch.bbox.height,
-                        font_name,
-                        font_size: ch.font_size,
-                        is_bold,
-                        is_italic,
-                        color_r: ch.color.r,
-                        color_g: ch.color.g,
-                        color_b: ch.color.b,
-                        is_monospace: ch.is_monospace,
-                        origin_x: ch.origin_x,
-                        origin_y: ch.origin_y,
-                        advance_width: ch.advance_width,
-                        rotation_degrees: ch.rotation_degrees,
-                        mcid: ch.mcid,
-                    })
-                })
-                .collect();
-
-            extracted_document_chars.extend(raw_chars.iter().map(|raw_char| raw_char.text));
-
-            let spans = group_chars_into_spans(&raw_chars, page_dims);
-            let tagged_result =
-                build_tagged_text_result(spans, page_num, tagged_context, artifact_rules, warnings);
-
-            emit_tagged_text_primitives(
-                tagged_result,
-                page_num,
-                declared_document_lang,
-                source_order,
-                warnings,
-                primitives,
-            );
-        }
-        Err(e) => {
+    let spans = match glyph_spans(doc, page_num, page, page_dims, warnings) {
+        Ok(spans) => spans,
+        Err(err) => {
             warnings.push(Warning {
                 kind: WarningKind::MalformedContent,
-                message: format!("Failed to extract text from page {}: {}", page_idx, e),
+                message: format!("Failed to extract text from page {page_num}: {err}"),
                 page: Some(page_num),
             });
+            return;
         }
+    };
+
+    extracted_document_chars.extend(spans.iter().flat_map(|s| s.content.chars()));
+    let tagged_result =
+        build_tagged_text_result(spans, page_num, tagged_context, artifact_rules, warnings);
+    emit_tagged_text_primitives(
+        tagged_result,
+        page_num,
+        declared_document_lang,
+        source_order,
+        warnings,
+        primitives,
+    );
+}
+
+/// Group the glyphs of a page into spans, upright text first.
+fn glyph_spans(
+    doc: &PdfDocument,
+    page_num: u32,
+    page: &PageObjects,
+    page_dims: &PageDimensions,
+    warnings: &mut Vec<Warning>,
+) -> Result<Vec<TextSpan>, String> {
+    let mut found = page_glyphs(doc, page_num as usize, page, page_dims)?;
+    if found.off_page > 0 {
+        warnings.push(Warning {
+            kind: WarningKind::FilteredArtifact,
+            message: format!(
+                "Left out {} character(s) placed outside the visible page",
+                found.off_page
+            ),
+            page: Some(page_num),
+        });
     }
+    found
+        .groups
+        .sort_by_key(|group| group.turn.is_sideways_on(page_dims));
+    Ok(found
+        .groups
+        .into_iter()
+        .flat_map(|group| {
+            let chars: Vec<RawChar> = group.glyphs.iter().filter_map(raw_char).collect();
+            group_chars_into_spans(&chars, page_dims, group.turn)
+        })
+        .collect())
+}
+
+fn raw_char(ch: &TextChar) -> Option<RawChar> {
+    let c = ch.char;
+    if c.is_control() && c != '\n' && c != '\t' {
+        return None;
+    }
+
+    let bold_from_weight = matches!(
+        ch.font_weight,
+        FontWeight::Bold | FontWeight::ExtraBold | FontWeight::Black
+    );
+    let is_bold =
+        !is_non_bold_font(&ch.font_name) && (is_bold_font(&ch.font_name) || bold_from_weight);
+
+    Some(RawChar {
+        text: c,
+        raw_x: ch.bbox.x,
+        raw_y: ch.bbox.y,
+        raw_width: ch.bbox.width,
+        raw_height: ch.bbox.height,
+        font_name: clean_font_name(&ch.font_name),
+        font_size: ch.font_size,
+        is_bold,
+        is_italic: is_italic_font(&ch.font_name) || ch.is_italic,
+        color_r: ch.color.r,
+        color_g: ch.color.g,
+        color_b: ch.color.b,
+        is_monospace: ch.is_monospace,
+        origin_x: ch.origin_x,
+        origin_y: ch.origin_y,
+        // With the character spacing, or letter-spaced words would fall apart.
+        advance_width: ch.rendered_advance,
+        rotation_degrees: ch.rotation_degrees,
+        mcid: ch.mcid,
+    })
 }
 
 fn build_tagged_text_result(

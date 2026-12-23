@@ -1,0 +1,73 @@
+//! Small files built to cost much more than their size.
+
+use olga::api::Document;
+use olga::formats::pdf::PdfDecoder;
+use olga::model::PrimitiveKind;
+use olga::traits::{DecodeResult, FormatDecoder};
+
+use crate::support::pdf::{Pdf, text_at};
+
+fn decode(pdf: Vec<u8>) -> DecodeResult {
+    PdfDecoder.decode(pdf).expect("the PDF opens")
+}
+
+fn has_warning(result: &DecodeResult, part: &str) -> bool {
+    result.warnings.iter().any(|w| w.message.contains(part))
+}
+
+/// The page tree's second child is an inner node that lists its own parent.
+#[test]
+fn a_cyclic_page_tree_ends() {
+    let pdf = Pdf::new().page("", &text_at(72.0, 700.0, "First page"));
+    let node = pdf.next();
+    let pdf = pdf
+        .object("<< /Type /Pages /Parent 2 0 R /Kids [2 0 R] /Count 1 >>")
+        .kid(node)
+        .build();
+
+    let text = Document::open_bytes(pdf, None).expect("opens").text();
+    assert!(text.contains("First page"), "{text}");
+}
+
+/// Each level invokes the next one twice, so 24 levels ask for 16 million
+/// invocations out of a few kilobytes.
+#[test]
+fn nested_forms_run_out_of_budget_instead_of_time() {
+    const LEVELS: usize = 24;
+    let mut pdf = Pdf::new();
+    let first = pdf.next();
+    for level in 0..LEVELS {
+        let next = first + level + 1;
+        let (resources, content) = if level + 1 < LEVELS {
+            (
+                format!("/Resources << /XObject << /X {next} 0 R >> >>"),
+                "/X Do /X Do",
+            )
+        } else {
+            (String::new(), "0 0 10 10 re S")
+        };
+        pdf = pdf.stream(
+            &format!("/Type /XObject /Subtype /Form /BBox [0 0 612 792] {resources}"),
+            content,
+        );
+    }
+    let resources = format!("/Resources << /Font << /F1 3 0 R >> /XObject << /X {first} 0 R >> >>");
+    let content = format!("{}/X Do", text_at(72.0, 700.0, "Still read"));
+    let result = decode(pdf.page(&resources, &content).build());
+
+    assert!(has_warning(&result, "nest too deeply or repeat too often"));
+    assert!(result.primitives.iter().any(|p| matches!(
+        &p.kind,
+        PrimitiveKind::Text { content, .. } if content == "Still read"
+    )));
+}
+
+/// Lowercasing `İ` makes the haystack longer than the text it came from.
+#[test]
+fn search_survives_letters_that_change_length_when_lowercased() {
+    let html = "<p>İİİİ straße needle</p>".as_bytes().to_vec();
+    let doc = Document::open_bytes(html, Some(olga::api::Format::Html)).expect("opens");
+    let hits = doc.search("NEEDLE");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].match_text, "needle");
+}

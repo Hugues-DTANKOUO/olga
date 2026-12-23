@@ -4,16 +4,18 @@
 //! visual lines, merge runs with consistent font/format into spans, and
 //! synthesize inter-word spaces from geometric gaps.
 
+use crate::formats::pdf::bidi::reading_order;
+use crate::formats::pdf::glyphs::QuarterTurn;
 use crate::formats::pdf::types::*;
 use crate::model::*;
 
 use super::clustering::cluster_chars_into_lines;
-use super::direction::{
-    infer_span_text_direction, inter_char_gap, is_vertical_rotation, ordered_chars_for_span,
-    synthesize_space_bbox,
-};
+use super::direction::infer_span_text_direction;
 
 /// Group raw characters into text spans.
+///
+/// The characters are measured in the upright frame of `turn`; the spans come
+/// out placed on the displayed page.
 ///
 /// Algorithm (v2):
 /// 1. Sort characters by position (top-to-bottom, left-to-right) so we don't
@@ -32,6 +34,7 @@ use super::direction::{
 pub(crate) fn group_chars_into_spans(
     chars: &[RawChar],
     page_dims: &PageDimensions,
+    turn: QuarterTurn,
 ) -> Vec<TextSpan> {
     if chars.is_empty() {
         return Vec::new();
@@ -52,10 +55,7 @@ pub(crate) fn group_chars_into_spans(
 
     for ch in &sorted_chars {
         if ch.text.is_whitespace() && ch.raw_width <= 0.0 {
-            if !current_chars.is_empty() {
-                // Keep the current span intact; the next visible character will
-                // reconstruct a spacing gap if needed.
-            }
+            // The next visible character reconstructs a spacing gap if needed.
             continue;
         }
 
@@ -69,39 +69,19 @@ pub(crate) fn group_chars_into_spans(
                 true
             } else {
                 let font_size = prev.font_size.max(1.0);
-                let prev_vertical = is_vertical_rotation(prev.rotation_degrees);
-                let curr_vertical = is_vertical_rotation(ch.rotation_degrees);
+                let h_gap = gap_between(prev, ch);
+                let v_drift = (ch.origin_y - prev.origin_y).abs();
 
-                if prev_vertical != curr_vertical {
-                    true
-                } else if prev_vertical {
-                    let axis_gap = ((ch.raw_y - prev.raw_y).abs()
-                        - prev.raw_height.max(ch.raw_height))
-                    .max(0.0);
-                    let cross_drift = (ch.raw_x - prev.raw_x).abs();
-
-                    axis_gap > font_size * SPAN_BREAK_GAP_RATIO
-                        || cross_drift > font_size * LINE_DRIFT_RATIO
-                } else {
-                    let h_gap = if prev.advance_width > 0.0 {
-                        ch.origin_x - (prev.origin_x + prev.advance_width)
-                    } else {
-                        ch.raw_x - (prev.raw_x + prev.raw_width)
-                    };
-
-                    let v_drift = (ch.raw_y - prev.raw_y).abs();
-
-                    h_gap > font_size * SPAN_BREAK_GAP_RATIO
-                        || v_drift > font_size * LINE_DRIFT_RATIO
-                        || ch.raw_x < prev.raw_x - font_size * NEWLINE_BACKTRACK_RATIO
-                }
+                h_gap > font_size * SPAN_BREAK_GAP_RATIO
+                    || v_drift > font_size * LINE_DRIFT_RATIO
+                    || ch.raw_x < prev.raw_x - font_size * NEWLINE_BACKTRACK_RATIO
             }
         } else {
             false
         };
 
         if should_break && !current_chars.is_empty() {
-            if let Some(span) = flush_span(&current_chars, page_dims) {
+            if let Some(span) = flush_span(&current_chars, page_dims, turn) {
                 spans.push(span);
             }
             current_chars.clear();
@@ -111,7 +91,7 @@ pub(crate) fn group_chars_into_spans(
     }
 
     if !current_chars.is_empty()
-        && let Some(span) = flush_span(&current_chars, page_dims)
+        && let Some(span) = flush_span(&current_chars, page_dims, turn)
     {
         spans.push(span);
     }
@@ -119,22 +99,23 @@ pub(crate) fn group_chars_into_spans(
     spans
 }
 
-fn flush_span(chars: &[&RawChar], page_dims: &PageDimensions) -> Option<TextSpan> {
+fn flush_span(
+    chars: &[&RawChar],
+    page_dims: &PageDimensions,
+    turn: QuarterTurn,
+) -> Option<TextSpan> {
     if chars.is_empty() {
         return None;
     }
+    let on_page = |rect| {
+        let (x, y, width, height) = turn.undo_rect(rect);
+        page_dims.normalize_bbox(x, y, width, height, true)
+    };
 
-    let (text_direction, text_direction_origin) = infer_span_text_direction(chars);
-    let ordered_chars = ordered_chars_for_span(chars, text_direction);
-    let mut text = String::new();
-    let mut char_bboxes = Vec::new();
-
-    for (i, ch) in ordered_chars.iter().enumerate() {
+    let mut visual: Vec<(char, BoundingBox)> = Vec::with_capacity(chars.len());
+    for (i, ch) in chars.iter().enumerate() {
         if i > 0 {
-            let prev = ordered_chars[i - 1];
-            let font_size = prev.font_size.max(1.0);
-            let gap = inter_char_gap(prev, ch, text_direction);
-
+            let prev = chars[i - 1];
             // Synthesize an inter-word space only when neither side is
             // already whitespace. Justified PDFs combine a real space glyph
             // with a large TJ displacement for inter-word stretching, which
@@ -143,22 +124,22 @@ fn flush_span(chars: &[&RawChar], page_dims: &PageDimensions) -> Option<TextSpan
             // on either adjacency keeps single spaces single and lets the
             // real whitespace represent the break.
             let already_spaced = prev.text.is_whitespace() || ch.text.is_whitespace();
-            if gap > font_size * WORD_GAP_RATIO && !already_spaced {
-                text.push(' ');
-                let space_bbox = synthesize_space_bbox(prev, ch, gap, text_direction, page_dims);
-                char_bboxes.push((' ', space_bbox));
+            let gap = gap_between(prev, ch);
+            if gap > prev.font_size.max(1.0) * WORD_GAP_RATIO && !already_spaced {
+                let left = prev.raw_x + prev.raw_width;
+                visual.push((' ', on_page((left, prev.raw_y, gap, prev.raw_height))));
             }
         }
-
-        let char_bbox =
-            page_dims.normalize_bbox(ch.raw_x, ch.raw_y, ch.raw_width, ch.raw_height, true);
-        // Push the character directly — NFC normalization of a single codepoint
-        // from pdf_oxide is a no-op in practice (combining marks are not emitted
-        // as standalone RawChars by the PDF text extraction pipeline).
-        text.push(ch.text);
-        char_bboxes.push((ch.text, char_bbox));
+        let bbox = on_page((ch.raw_x, ch.raw_y, ch.raw_width, ch.raw_height));
+        visual.push((ch.text, bbox));
     }
 
+    let visual_text: Vec<char> = visual.iter().map(|(ch, _)| *ch).collect();
+    let mut char_bboxes = match reading_order(&visual_text) {
+        Some(order) => order.into_iter().map(|at| visual[at]).collect(),
+        None => visual,
+    };
+    let text: String = char_bboxes.iter().map(|(ch, _)| *ch).collect();
     let trimmed = text.trim().to_string();
     if trimmed.is_empty() {
         return None;
@@ -186,10 +167,15 @@ fn flush_span(chars: &[&RawChar], page_dims: &PageDimensions) -> Option<TextSpan
         .map(|c| c.raw_y + c.raw_height)
         .fold(f32::NEG_INFINITY, f32::max);
 
-    let merged_bbox = page_dims.normalize_bbox(min_x, min_y, max_x - min_x, max_y - min_y, true);
+    let merged_bbox = on_page((min_x, min_y, max_x - min_x, max_y - min_y));
 
-    let first = ordered_chars.first()?;
+    let first = chars.first()?;
     let color = compute_span_color(chars);
+    let (text_direction, text_direction_origin) = if turn.is_sideways_on(page_dims) {
+        (TextDirection::TopToBottom, ValueOrigin::Observed)
+    } else {
+        infer_span_text_direction(chars)
+    };
 
     Some(TextSpan {
         content: trimmed,
@@ -204,6 +190,15 @@ fn flush_span(chars: &[&RawChar], page_dims: &PageDimensions) -> Option<TextSpan
         mcid: first.mcid,
         char_bboxes,
     })
+}
+
+/// Empty distance between two neighbouring glyphs of a line.
+fn gap_between(prev: &RawChar, ch: &RawChar) -> f32 {
+    if prev.advance_width > 0.0 {
+        ch.origin_x - (prev.origin_x + prev.advance_width)
+    } else {
+        ch.raw_x - (prev.raw_x + prev.raw_width)
+    }
 }
 
 fn compute_span_color(chars: &[&RawChar]) -> Option<Color> {

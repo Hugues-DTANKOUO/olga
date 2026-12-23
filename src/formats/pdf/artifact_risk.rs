@@ -161,7 +161,7 @@ fn repeated_vector_artifact_parts(
             let thin = bbox
                 .width
                 .min(bbox.height)
-                .max(thickness / page_dims.effective_width.max(1.0));
+                .max(page_dims.normalize_length(*thickness));
             let suspicious =
                 length >= 0.25 && thin <= 0.02 && classify_artifact_band(bbox).is_some();
             Some((

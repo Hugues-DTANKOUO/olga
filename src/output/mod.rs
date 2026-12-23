@@ -27,6 +27,8 @@ pub mod json;
 #[cfg(feature = "pdf")]
 pub mod markdown;
 pub mod md_tree;
+#[cfg(feature = "pdf")]
+pub(crate) mod pdf_grid;
 pub mod prim_spatial;
 #[cfg(feature = "pdf")]
 pub(crate) mod row_cluster;
