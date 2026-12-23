@@ -51,30 +51,40 @@ pub(super) fn looks_like_multicolumn(lines: &[VisualLine]) -> bool {
 }
 
 pub(super) fn tag_page_numbers(primitives: &mut [Primitive]) {
-    for prim in primitives.iter_mut() {
-        if let Some(text) = prim.text_content() {
-            let trimmed = text.trim();
-            if trimmed.is_empty() || trimmed.chars().count() > 3 {
-                continue;
-            }
-            if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-                continue;
-            }
-            if prim.bbox.y + prim.bbox.height < 0.88 {
-                continue;
-            }
-            if !prim.hints.is_empty() {
-                continue;
-            }
-            prim.hints.push(SemanticHint {
-                kind: HintKind::PageFooter,
-                confidence: 0.80,
-                source: HintSource::HeuristicInferred {
-                    detector: "page_number".to_string(),
-                },
-            });
-        }
+    let page_numbers: Vec<usize> = (0..primitives.len())
+        .filter(|&index| is_page_number(index, primitives))
+        .collect();
+    for index in page_numbers {
+        primitives[index].hints.push(SemanticHint {
+            kind: HintKind::PageFooter,
+            confidence: 0.80,
+            source: HintSource::HeuristicInferred {
+                detector: "page_number".to_string(),
+            },
+        });
     }
+}
+
+/// One to three digits alone on a line at the bottom of the page. A number
+/// that shares its line with other text is a total or a cell.
+fn is_page_number(index: usize, primitives: &[Primitive]) -> bool {
+    let prim = &primitives[index];
+    let Some(text) = prim.text_content().map(str::trim) else {
+        return false;
+    };
+    let middle = prim.bbox.y + prim.bbox.height / 2.0;
+    (1..=3).contains(&text.len())
+        && text.bytes().all(|b| b.is_ascii_digit())
+        && prim.bbox.bottom() >= 0.88
+        && prim.hints.is_empty()
+        && !primitives.iter().enumerate().any(|(other, neighbour)| {
+            other != index
+                && neighbour.page == prim.page
+                && (neighbour.bbox.y..=neighbour.bbox.bottom()).contains(&middle)
+                && neighbour
+                    .text_content()
+                    .is_some_and(|text| !text.trim().is_empty())
+        })
 }
 
 pub(super) fn strip_stream_table_hints(primitives: &mut [Primitive]) {
