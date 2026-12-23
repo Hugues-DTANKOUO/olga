@@ -60,8 +60,10 @@ elsewhere:
 
 - `EmptyContent` — a scanned PDF (or any document with no native
   text). Send it through OCR first, then re-open the result.
-- `Encrypted` — password-protected input. Decrypt, then re-open.
-- `DecodeFailed` — the source is malformed or truncated.
+- `DecodeFailed` — the metadata could be read but not the content.
+
+A file that needs a password, or that is too damaged to read at all, is
+refused earlier: `Document.open` raises `OlgaError`.
 
 **Degradations** mean Olga can still produce output but fidelity
 drops on specific axes (heuristic structure, approximate pagination,

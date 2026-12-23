@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::io::Cursor;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use quick_xml::events::Event;
 use quick_xml::reader::Reader;
@@ -61,12 +61,12 @@ pub(crate) struct DocumentPageCounts {
 }
 
 /// Image payloads of one part, by relationship id.
-pub(crate) type PartMedia = HashMap<String, Rc<Vec<u8>>>;
+pub(crate) type PartMedia = HashMap<String, Arc<[u8]>>;
 
 /// Images already read, by path: headers often repeat the same logo.
 #[derive(Default)]
 pub(crate) struct MediaCache {
-    payloads: HashMap<String, Option<Rc<Vec<u8>>>>,
+    payloads: HashMap<String, Option<Arc<[u8]>>>,
 }
 
 impl MediaCache {
@@ -91,9 +91,9 @@ impl MediaCache {
             let payload = self
                 .payloads
                 .entry(path.clone())
-                .or_insert_with(|| read_zip_entry_opt(archive, &path).map(Rc::new));
+                .or_insert_with(|| read_zip_entry_opt(archive, &path).map(Arc::from));
             if let Some(payload) = payload {
-                media.insert(id.clone(), Rc::clone(payload));
+                media.insert(id.clone(), Arc::clone(payload));
             } else {
                 package_issue_counts.missing_media_payloads += 1;
                 warnings.push(Warning {

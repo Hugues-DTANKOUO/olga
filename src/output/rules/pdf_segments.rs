@@ -18,79 +18,29 @@ pub(crate) struct PdfSegment {
     pub(crate) y1: f32,
 }
 
-/// Extract stroked line segments from a PDF page in raw PDF coordinates.
+/// The stroked straight lines and rectangle edges of a page.
 ///
-/// Sources:
-/// - `doc.extract_lines(page_idx)` — stroked straight lines.
-/// - `doc.extract_rects(page_idx)` — stroked rectangles; each contributes
-///   its four edges as independent segments.
-///
-/// Paths without a stroke (fill-only) are skipped. Classification into
-/// horizontal/vertical/oblique is deferred to [`snap_to_grid`](super::snap_to_grid),
-/// which needs the target grid resolution.
-pub(crate) fn extract_pdf_segments(doc: &mut PdfDocument, page_idx: usize) -> Vec<PdfSegment> {
+/// Fill-only paths are skipped. A line is rebuilt from its bounding box, which
+/// is exact for the axis-aligned lines a grid can show; oblique ones are
+/// dropped by [`snap_to_grid`](super::snap_to_grid).
+pub(crate) fn extract_pdf_segments(doc: &PdfDocument, page_idx: usize) -> Vec<PdfSegment> {
     let mut segments = Vec::new();
-
-    if let Ok(lines) = doc.extract_lines(page_idx) {
-        for line in &lines {
-            if !line.has_stroke() {
-                continue;
-            }
-            let b = &line.bbox;
-            // For axis-aligned lines, bbox endpoints reproduce the line
-            // exactly. For oblique lines the AABB gives a conservative
-            // reconstruction; those segments get dropped at classification.
-            segments.push(PdfSegment {
-                x0: b.x,
-                y0: b.y,
-                x1: b.x + b.width,
-                y1: b.y + b.height,
-            });
+    for path in doc.extract_paths(page_idx).unwrap_or_default() {
+        if !path.has_stroke() {
+            continue;
+        }
+        let (left, bottom) = (path.bbox.x, path.bbox.y);
+        let (right, top) = (left + path.bbox.width, bottom + path.bbox.height);
+        let mut add = |x0, y0, x1, y1| segments.push(PdfSegment { x0, y0, x1, y1 });
+        if path.is_straight_line() {
+            add(left, bottom, right, top);
+        } else if path.is_rectangle() {
+            add(left, bottom, right, bottom);
+            add(left, top, right, top);
+            add(left, bottom, left, top);
+            add(right, bottom, right, top);
         }
     }
-
-    if let Ok(rects) = doc.extract_rects(page_idx) {
-        for rect in &rects {
-            if !rect.has_stroke() {
-                continue;
-            }
-            let b = &rect.bbox;
-            let x_lo = b.x;
-            let y_lo = b.y;
-            let x_hi = b.x + b.width;
-            let y_hi = b.y + b.height;
-
-            // Bottom edge
-            segments.push(PdfSegment {
-                x0: x_lo,
-                y0: y_lo,
-                x1: x_hi,
-                y1: y_lo,
-            });
-            // Top edge
-            segments.push(PdfSegment {
-                x0: x_lo,
-                y0: y_hi,
-                x1: x_hi,
-                y1: y_hi,
-            });
-            // Left edge
-            segments.push(PdfSegment {
-                x0: x_lo,
-                y0: y_lo,
-                x1: x_lo,
-                y1: y_hi,
-            });
-            // Right edge
-            segments.push(PdfSegment {
-                x0: x_hi,
-                y0: y_lo,
-                x1: x_hi,
-                y1: y_hi,
-            });
-        }
-    }
-
     segments
 }
 

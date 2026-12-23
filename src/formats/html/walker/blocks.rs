@@ -160,7 +160,7 @@ fn into_primitive(block: Block, y: f32, height: f32, source_order: u64) -> Primi
             let mut primitive = Primitive::synthetic(
                 PrimitiveKind::Image {
                     format: ImageFormat::Unknown,
-                    data: Vec::new(),
+                    data: Default::default(),
                     alt_text: alt,
                 },
                 BoundingBox::new(0.0, y, 1.0, height),

@@ -7,7 +7,7 @@ use super::traversal::build_tagged_pdf_context;
 use super::{ImageAltBinding, TaggedImageAppearance, TaggedPageContext, TaggedPdfContext};
 
 pub(crate) fn load_tagged_pdf_context(
-    doc: &mut PdfDocument,
+    doc: &PdfDocument,
     warnings: &mut Vec<Warning>,
 ) -> TaggedPdfContext {
     let mark_info = match doc.mark_info() {

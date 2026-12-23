@@ -22,7 +22,7 @@
 //!
 //! Four focused stages, each owned by its own submodule:
 //!
-//! 1. [`pdf_segments`] — read `extract_lines` / `extract_rects` from the PDF
+//! 1. [`pdf_segments`] — read the stroked lines and rectangles of the PDF
 //!    and return [`PdfSegment`]s in raw PDF coordinates (Y-up, points).
 //! 2. [`normalize`] — apply the word-placement `(min_x, min_y, cw, ch)`
 //!    bounds to emit [`RawSegment`]s in `[0, 1]` normalized coordinates
@@ -46,6 +46,6 @@ mod snap;
 mod tests;
 
 pub(crate) use adjust::adjust_rules;
-pub(crate) use normalize::{RawSegment, normalize_segments};
-pub(crate) use pdf_segments::{extract_pdf_segments, pdf_segments_bounds};
+pub(crate) use normalize::normalize_segments;
+pub(crate) use pdf_segments::{PdfSegment, extract_pdf_segments, pdf_segments_bounds};
 pub(crate) use snap::{GridRule, snap_to_grid};

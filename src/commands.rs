@@ -17,6 +17,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+use crate::console::format_size;
 use olga::api::{Document, Health, HealthIssue, SearchHit};
 
 // ---------------------------------------------------------------------------
@@ -29,16 +30,6 @@ fn open(path: &Path) -> Result<Document, Box<dyn std::error::Error>> {
     Document::open(path).map_err(|e| -> Box<dyn std::error::Error> {
         format!("cannot open '{}': {}", path.display(), e).into()
     })
-}
-
-fn format_size(bytes: u64) -> String {
-    if bytes < 1024 {
-        format!("{} B", bytes)
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
-    } else {
-        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -115,7 +106,6 @@ fn health_to_json(report: &olga::api::Processability) -> Value {
 /// consumer can dispatch on the kind without parsing free-form strings.
 fn issue_to_json(issue: &HealthIssue) -> Value {
     match issue {
-        HealthIssue::Encrypted => json!({"kind": "Encrypted"}),
         HealthIssue::EmptyContent => json!({"kind": "EmptyContent"}),
         HealthIssue::DecodeFailed => json!({"kind": "DecodeFailed"}),
         HealthIssue::ApproximatePagination { basis } => {

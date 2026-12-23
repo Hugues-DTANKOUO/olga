@@ -12,7 +12,6 @@ import olgadoc
 
 VALID_HEALTH = {"ok", "degraded", "blocked"}
 KNOWN_KINDS = {
-    "Encrypted",
     "EmptyContent",
     "DecodeFailed",
     "ApproximatePagination",

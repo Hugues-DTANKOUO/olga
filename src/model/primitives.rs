@@ -12,6 +12,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::sync::Arc;
 
 use super::geometry::{BoundingBox, Point};
 use super::hints::{HintKind, HintSource, SemanticHint};
@@ -361,31 +362,39 @@ pub enum PrimitiveKind {
     Image {
         /// Image format.
         format: ImageFormat,
-        /// Raw image bytes.
-        #[serde(with = "serde_bytes_base64")]
-        data: Vec<u8>,
+        /// Raw image bytes. Shared: an image used many times is held once.
+        #[serde(with = "hex_bytes")]
+        data: Arc<[u8]>,
         /// Alt text (from HTML alt attribute, DOCX description, etc.).
         alt_text: Option<String>,
     },
 }
 
-/// Custom serde module for base64-encoding image bytes in JSON.
-mod serde_bytes_base64 {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+/// Image bytes as a string of hexadecimal digits, in serialized primitives.
+mod hex_bytes {
+    use std::sync::Arc;
 
-    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
-        let hex = bytes
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(bytes: &Arc<[u8]>, serializer: S) -> Result<S::Ok, S::Error> {
+        const DIGITS: &[u8; 16] = b"0123456789abcdef";
+        let hex: String = bytes
             .iter()
-            .map(|b| format!("{:02x}", b))
-            .collect::<String>();
-        hex.serialize(serializer)
+            .flat_map(|&byte| [byte >> 4, byte & 15])
+            .map(|digit| char::from(DIGITS[usize::from(digit)]))
+            .collect();
+        serializer.serialize_str(&hex)
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Arc<[u8]>, D::Error> {
         let hex = String::deserialize(deserializer)?;
-        (0..hex.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).map_err(serde::de::Error::custom))
-            .collect()
+        let digit = |byte: u8| char::from(byte).to_digit(16);
+        let (pairs, rest) = hex.as_bytes().as_chunks();
+        pairs
+            .iter()
+            .map(|&[high, low]| Some((digit(high)? << 4 | digit(low)?) as u8))
+            .collect::<Option<Arc<[u8]>>>()
+            .filter(|_| rest.is_empty())
+            .ok_or_else(|| D::Error::custom("image bytes are not pairs of hexadecimal digits"))
     }
 }

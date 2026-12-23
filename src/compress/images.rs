@@ -28,7 +28,7 @@ pub(super) enum Replacement {
     Lossless(Stream),
     Photo(Stream),
     /// A form that paints the layers of a page, and the streams it uses.
-    Layered(LayeredPage),
+    Layered(Box<LayeredPage>),
 }
 
 /// The layers of a page, ready to be written.
@@ -57,7 +57,8 @@ pub(super) fn recode_bits(document: &Document, stream: &Stream) -> Option<Replac
     let value = |key: &[u8]| dict.get_deref(key, document).ok();
     let is_mask = value(b"ImageMask").is_some_and(|v| matches!(v, Object::Boolean(true)));
     let bits = value(b"BitsPerComponent").and_then(|v| v.as_i64().ok());
-    if !(is_mask || bits == Some(1)) || (!is_mask && channels(document, dict)? != 1) {
+    let is_bitmap = is_mask || (bits == Some(1) && channels(document, dict)? == 1);
+    if !is_bitmap {
         return None;
     }
     if stream
@@ -153,10 +154,8 @@ pub(super) fn reduce(
         let page = shrink(&raster, dpi_x, dpi_y, settings.ink_dpi);
         let dpi = dpi_x.min(settings.ink_dpi);
         let layers = layers::split(page.as_ref().unwrap_or(&raster), dpi, &settings.layers)?;
-        Some(Replacement::Layered(LayeredPage::new(
-            layers,
-            colorspace.clone(),
-        )))
+        let page = LayeredPage::new(layers, colorspace.clone());
+        Some(Replacement::Layered(Box::new(page)))
     };
     // Layers keep the text sharper than any photograph of the same size, so
     // the photograph is only tried when they do not apply.

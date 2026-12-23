@@ -428,9 +428,31 @@ fn images_are_found_however_they_are_written() {
         result
             .images
             .iter()
-            .all(|image| image.alt_text.as_deref() == Some("alt") && image.data == PNG)
+            .all(|image| image.alt_text.as_deref() == Some("alt") && *image.data == *PNG)
     );
     assert_eq!(texts_of(&result), ["Top"]);
+}
+
+#[test]
+fn an_image_used_many_times_is_held_once() {
+    let body =
+        r#"<w:p><w:r><w:pict><v:shape><v:imagedata r:id="i"/></v:shape></w:pict></w:r></w:p>"#
+            .repeat(50);
+    let result = decode(build_docx_with_parts_and_rels(
+        &body,
+        None,
+        None,
+        &[r#"<Relationship Id="i" Type="t/image" Target="media/a.png"/>"#],
+        &[("word/media/a.png", PNG)],
+    ));
+    assert_eq!(result.images.len(), 50);
+    let first = &result.images[0].data;
+    assert!(
+        result
+            .images
+            .iter()
+            .all(|image| std::sync::Arc::ptr_eq(&image.data, first))
+    );
 }
 
 #[test]
@@ -445,7 +467,7 @@ fn an_embedded_object_with_a_preview_has_one_image() {
         &[("word/media/a.png", PNG)],
     ));
     assert_eq!(image_count(&result), 1);
-    assert_eq!(result.images[0].data, PNG);
+    assert_eq!(*result.images[0].data, *PNG);
     assert!(
         result
             .warnings

@@ -41,7 +41,7 @@ fn image_prim(y: f32, alt: Option<&str>, order: u64) -> Primitive {
     Primitive::observed(
         PrimitiveKind::Image {
             format: ImageFormat::Png,
-            data: vec![0x89, 0x50, 0x4E, 0x47],
+            data: [0x89, 0x50, 0x4E, 0x47].into(),
             alt_text: alt.map(|s| s.to_string()),
         },
         BoundingBox::new(0.1, y, 0.5, 0.3),

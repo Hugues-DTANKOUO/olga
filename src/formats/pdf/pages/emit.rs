@@ -28,7 +28,7 @@ pub(crate) fn paths_to_primitives(
                 let start = page_dims.normalize_point(*x0, *y0, true);
                 let end = page_dims.normalize_point(*x1, *y1, true);
 
-                let norm_thickness = thickness / page_dims.effective_width.max(1.0);
+                let norm_thickness = page_dims.normalize_length(*thickness);
 
                 let bbox = BoundingBox::new(
                     start.x.min(end.x),
@@ -74,7 +74,7 @@ pub(crate) fn paths_to_primitives(
                     (Some(r), Some(g), Some(b)) => Some(Color::rgb(*r, *g, *b)),
                     _ => None,
                 };
-                let norm_st = Some(stroke_thickness / page_dims.effective_width.max(1.0));
+                let norm_st = Some(page_dims.normalize_length(*stroke_thickness));
 
                 let prim = Primitive::observed(
                     PrimitiveKind::Rectangle {

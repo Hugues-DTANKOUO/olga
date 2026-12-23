@@ -107,7 +107,7 @@ fn decode_metadata() {
     let meta = decoder.metadata(&data).unwrap();
     assert_eq!(meta.format, DocumentFormat::Xlsx);
     assert_eq!(meta.page_count, 2);
-    assert!(meta.is_processable());
+    assert!(!meta.encrypted);
 }
 
 #[test]

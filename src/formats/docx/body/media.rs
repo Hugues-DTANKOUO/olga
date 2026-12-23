@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use crate::error::{Warning, WarningKind};
 use crate::formats::xml_utils::guess_image_format;
@@ -66,7 +67,7 @@ pub(super) fn emit_docx_image_for_relationship(
     let mut prim = Primitive::reconstructed(
         PrimitiveKind::Image {
             format,
-            data: data.to_vec(),
+            data: Arc::clone(data),
             alt_text: current_drawing.and_then(|drawing| drawing.alt_text.clone()),
         },
         bbox,
@@ -167,7 +168,7 @@ pub(super) fn emit_docx_ole_object(
     let mut prim = Primitive::reconstructed(
         PrimitiveKind::Image {
             format: ImageFormat::Unknown,
-            data: vec![],
+            data: Arc::default(),
             alt_text: current_drawing
                 .and_then(|drawing| drawing.alt_text.clone())
                 .or_else(|| Some("[Embedded OLE Object]".to_string())),

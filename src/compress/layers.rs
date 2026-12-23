@@ -325,12 +325,11 @@ fn fill_holes(cells: &mut [Option<[u8; 3]>], width: usize, height: usize) {
             let mut sum = [0u32; 3];
             let mut count = 0;
             for cy in y * 2..(y * 2 + 2).min(height) {
-                for cell in &cells[cy * width + x * 2..cy * width + (x * 2 + 2).min(width)] {
-                    if let Some(color) = cell {
-                        count += 1;
-                        for (sum, &value) in sum.iter_mut().zip(color) {
-                            *sum += u32::from(value);
-                        }
+                let row = &cells[cy * width + x * 2..cy * width + (x * 2 + 2).min(width)];
+                for color in row.iter().flatten() {
+                    count += 1;
+                    for (sum, &value) in sum.iter_mut().zip(color) {
+                        *sum += u32::from(value);
                     }
                 }
             }

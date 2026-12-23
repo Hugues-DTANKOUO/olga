@@ -362,7 +362,7 @@ mod tests {
                 let mut z = (x as u64) << 32 ^ (y as u64) << 8 ^ seed;
                 z = (z ^ z >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
                 z = (z ^ z >> 27).wrapping_mul(0x94D0_49BB_1331_11EB);
-                (z ^ z >> 31) % seed == 0
+                (z ^ z >> 31).is_multiple_of(seed)
             };
             assert_round_trip(131, 67, noise);
         }
