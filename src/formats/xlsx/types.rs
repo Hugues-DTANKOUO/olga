@@ -87,8 +87,6 @@ pub(crate) struct SheetNativeMetadata {
 /// Per-sheet processing context.
 #[derive(Debug)]
 pub(crate) struct SheetContext {
-    /// Sheet index (0-based), used as the "page" number in Primitives.
-    pub page: u32,
     /// Total number of rows with data (for Y normalization).
     pub total_rows: u32,
     /// Total number of columns with data (for X normalization).
@@ -103,6 +101,7 @@ pub(crate) struct SheetContext {
     pub comments: BTreeMap<(u32, u32), String>,
     merge_index: RowIndex,
     hyperlink_index: RowIndex,
+    table_index: RowIndex,
 }
 
 /// Finds the ranges that cover a row without scanning all of them.
@@ -146,22 +145,10 @@ impl RowIndex {
 }
 
 impl SheetContext {
-    /// Build a sheet context from raw dimensions and parsed SpreadsheetML metadata.
-    ///
-    /// OOXML `<row hidden="true"/>` and `<col hidden="true"/>` are
-    /// *UI-visibility* signals — they control whether Excel's grid hides
-    /// the row/column in the spreadsheet view — not authorial signals that
-    /// the values should be excluded from extraction. Mainstream readers
-    /// (`pandas.read_excel` via openpyxl, `calamine`, Apache POI,
-    /// LibreOffice's converters) surface hidden-cell values unconditionally,
-    /// because the values remain part of the workbook's data regardless of
-    /// whether they are rendered on screen. Treating `hidden="true"` as an
-    /// extraction filter silently drops authored content (e.g. a hidden
-    /// "GST/QST" column in a budget sheet) that every other extractor emits.
-    ///
-    /// The sheet context therefore ignores the hidden flags entirely:
-    /// positioning and emission treat every row and column as present.
-    pub fn new(page: u32, total_rows: u32, total_cols: u32, metadata: SheetNativeMetadata) -> Self {
+    /// Hidden rows and columns are not special: `hidden` says how Excel draws
+    /// the grid, not that the values are gone. Every mainstream reader returns
+    /// them, and dropping them would silently lose authored content.
+    pub fn new(total_rows: u32, total_cols: u32, metadata: SheetNativeMetadata) -> Self {
         let merge_index = RowIndex::new(
             metadata
                 .merged
@@ -171,8 +158,14 @@ impl SheetContext {
         let hyperlink_index =
             RowIndex::new(metadata.hyperlinks.iter().map(|h| (h.start_row, h.end_row)));
 
+        let table_index = RowIndex::new(
+            metadata
+                .native_tables
+                .iter()
+                .map(|t| (t.start_row, t.end_row)),
+        );
+
         Self {
-            page,
             total_rows: total_rows.max(1),
             total_cols: total_cols.max(1),
             merged: metadata.merged,
@@ -181,6 +174,7 @@ impl SheetContext {
             comments: metadata.comments,
             merge_index,
             hyperlink_index,
+            table_index,
         }
     }
 
@@ -213,11 +207,12 @@ impl SheetContext {
             .any(|m| (m.start_row, m.start_col) != (row, col))
     }
 
-    /// Resolve the native table containing a cell, if any.
-    pub fn native_table_for_cell(&self, row: u32, col: u32) -> Option<&NativeTable> {
-        self.native_tables
-            .iter()
-            .find(|table| table.contains(row, col))
+    /// Index of the declared table containing a cell.
+    pub fn native_table_at(&self, row: u32, col: u32) -> Option<usize> {
+        self.table_index
+            .covering(row)
+            .filter(|&i| self.native_tables[i].contains(row, col))
+            .min()
     }
 
     pub fn hyperlink_for_cell(&self, row: u32, col: u32) -> Option<&str> {

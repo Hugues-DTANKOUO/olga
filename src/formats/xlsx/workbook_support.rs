@@ -1,12 +1,10 @@
 use std::collections::HashMap;
-use std::io::Cursor;
 
 use quick_xml::events::Event;
 use quick_xml::reader::Reader as XmlReader;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::error::{IdpError, IdpResult, Warning, WarningKind};
-use crate::formats::package::{decode_xml, read_part};
+use crate::formats::package::decode_xml;
 use crate::formats::xml_utils::{attr_value, local_name};
 
 use super::rich_text::RichText;
@@ -80,31 +78,16 @@ impl WorkbookStyleProfile {
     }
 }
 
-pub(crate) fn load_shared_strings(
-    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
-) -> IdpResult<Vec<String>> {
-    let part = read_part(archive, "xl/sharedStrings.xml").map_err(|err| IdpError::Decode {
-        context: "xlsx shared strings".to_string(),
-        message: format!("Failed to read xl/sharedStrings.xml: {err}"),
-    })?;
-    let Some(xml) = part else {
-        return Ok(Vec::new());
-    };
-
-    parse_shared_strings(&xml).map_err(|err| IdpError::Decode {
-        context: "xlsx shared strings".to_string(),
-        message: format!("Failed to parse xl/sharedStrings.xml: {err}"),
-    })
-}
-
 /// Cells address this table by position, so every `<si>` must take a slot,
 /// including the self-closing form of an empty string.
-fn parse_shared_strings(xml: &[u8]) -> Result<Vec<String>, quick_xml::Error> {
+pub(crate) fn parse_shared_strings(
+    xml: &[u8],
+    strings: &mut Vec<String>,
+) -> Result<(), quick_xml::Error> {
     let xml = decode_xml(xml);
     let mut reader = XmlReader::from_str(&xml);
     reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
-    let mut strings = Vec::new();
     let mut item = RichText::default();
 
     loop {
@@ -124,7 +107,7 @@ fn parse_shared_strings(xml: &[u8]) -> Result<Vec<String>, quick_xml::Error> {
         buf.clear();
     }
 
-    Ok(strings)
+    Ok(())
 }
 
 pub(crate) fn parse_workbook_date_1904(xml: &[u8]) -> bool {
@@ -153,31 +136,6 @@ pub(crate) fn parse_workbook_date_1904(xml: &[u8]) -> bool {
     }
 
     false
-}
-
-pub(crate) fn load_workbook_style_profile(
-    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
-    warnings: &mut Vec<Warning>,
-) -> IdpResult<WorkbookStyleProfile> {
-    let part = read_part(archive, "xl/styles.xml").map_err(|err| IdpError::Decode {
-        context: "xlsx styles".to_string(),
-        message: format!("Failed to read xl/styles.xml: {err}"),
-    })?;
-    let Some(xml) = part else {
-        return Ok(WorkbookStyleProfile::default());
-    };
-
-    parse_style_profile(&xml).map_err(|err| {
-        warnings.push(Warning {
-            kind: WarningKind::MalformedContent,
-            message: format!("Failed to parse xl/styles.xml: {err}"),
-            page: None,
-        });
-        IdpError::Decode {
-            context: "xlsx styles".to_string(),
-            message: err.to_string(),
-        }
-    })
 }
 
 pub(crate) fn parse_style_profile(xml: &[u8]) -> Result<WorkbookStyleProfile, quick_xml::Error> {
@@ -349,10 +307,9 @@ mod tests {
   </si>
   <si><t>東京</t><rPh sb="0" eb="2"><t>トウキョウ</t></rPh><phoneticPr fontId="1"/></si>
 </sst>"#;
-        assert_eq!(
-            parse_shared_strings(xml.as_bytes()).unwrap(),
-            ["first", "", "", "Prix < 5 000", "東京"]
-        );
+        let mut strings = Vec::new();
+        parse_shared_strings(xml.as_bytes(), &mut strings).unwrap();
+        assert_eq!(strings, ["first", "", "", "Prix < 5 000", "東京"]);
     }
 
     #[test]

@@ -63,6 +63,7 @@ fn list_assembly_through_engine() {
                 depth: 0,
                 ordered: false,
                 list_group: None,
+                number: None,
             },
         ),
         hinted(
@@ -71,6 +72,7 @@ fn list_assembly_through_engine() {
                 depth: 0,
                 ordered: false,
                 list_group: None,
+                number: None,
             },
         ),
     ];

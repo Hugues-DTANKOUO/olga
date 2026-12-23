@@ -61,11 +61,12 @@ impl TableDetector {
                         colspan,
                     },
                     HintKind::TableHeader {
+                        row,
                         col,
                         rowspan,
                         colspan,
                     } => HintKind::TableCellContinuation {
-                        row: 0,
+                        row,
                         col,
                         rowspan,
                         colspan,

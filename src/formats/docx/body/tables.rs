@@ -299,6 +299,7 @@ impl ActiveTableState {
                     });
                     let table_hint = if cell.is_header {
                         SemanticHint::from_format(HintKind::TableHeader {
+                            row: 0,
                             col: cell.col,
                             rowspan: cell.rowspan,
                             colspan: cell.colspan,

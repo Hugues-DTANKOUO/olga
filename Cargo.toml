@@ -36,7 +36,7 @@ default = ["xlsx", "pdf", "docx", "html"]
 # format-specific dependencies. The umbrella `_ooxml` private feature
 # pulls in the shared `quick-xml` + `zip` deps that both DOCX and
 # XLSX need ; consumers should NOT enable `_ooxml` directly.
-xlsx = ["dep:calamine", "_ooxml"]
+xlsx = ["_ooxml"]
 pdf = ["dep:pdf_oxide"]
 docx = ["_ooxml"]
 html = ["dep:scraper", "dep:ego-tree"]
@@ -64,7 +64,6 @@ rstar = "0.14"
 clap = { version = "4", features = ["derive"] }
 
 # ─── Format-specific deps (optional via [features] above) ───────
-calamine = { version = "0.40", features = ["dates"], optional = true }
 pdf_oxide = { version = "0.3.78", optional = true }
 ego-tree = { version = "0.11", optional = true }
 scraper = { version = "0.29", optional = true }

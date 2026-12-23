@@ -1,6 +1,7 @@
 use serde_json::{Value, json};
 
 use crate::model::{BoundingBox, DocumentNode, NodeKind};
+use crate::output::table_grid::GridAxes;
 
 use super::helpers::{round2, round4};
 use super::nodes::ElementCounter;
@@ -40,7 +41,7 @@ pub(super) fn render_table(
                             colspan: *colspan,
                             text: text.clone(),
                             bbox: cell_node.bbox,
-                            is_header: *row == 0,
+                            is_header: *row == 0 || is_marked_header(cell_node),
                         });
                     }
                 }
@@ -60,36 +61,35 @@ pub(super) fn render_table(
                     colspan: *colspan,
                     text: text.clone(),
                     bbox: row_node.bbox,
-                    is_header: *row == 0,
+                    is_header: *row == 0 || is_marked_header(row_node),
                 });
             }
             _ => {}
         }
     }
 
-    // Build the simple 2D data array.
-    let mut grid: Vec<Vec<String>> = vec![vec![String::new(); cols as usize]; rows as usize];
-    for cell in &cell_list {
-        let r = cell.row as usize;
-        let c = cell.col as usize;
-        if r < grid.len() && c < grid[0].len() {
-            grid[r][c] = cell.text.clone();
+    // `headers` is the first used row and `data` the rows below it. A table
+    // too sparse to lay out has neither, only `cells`.
+    let axes = GridAxes::fit(cell_list.iter().map(|c| (c.row, c.col)));
+    let mut grid = axes.as_ref().map_or_else(Vec::new, |axes| {
+        vec![vec![String::new(); axes.cols.len()]; axes.rows.len()]
+    });
+    if let Some(axes) = &axes {
+        for cell in &cell_list {
+            if let Some((r, c)) = axes.slot(cell.row, cell.col) {
+                grid[r][c].clone_from(&cell.text);
+            }
         }
     }
+    let data = grid.split_off(grid.len().min(1));
+    let headers = grid.pop().unwrap_or_default();
 
-    // Separate headers (row 0) from data (rest).
-    let (headers, data) = if !grid.is_empty() {
-        let headers = grid[0].clone();
-        let data: Vec<Vec<String>> = grid.into_iter().skip(1).collect();
-        (headers, data)
-    } else {
-        (Vec::new(), Vec::new())
-    };
-
-    // Only emit the detailed cells array when at least one cell has
-    // non-trivial spans (rowspan>1 or colspan>1), since headers+data
-    // already carry all text content for simple grids.
-    let has_complex_spans = cell_list.iter().any(|c| c.rowspan > 1 || c.colspan > 1);
+    // `cells` adds what the grid cannot say: spans, headers below the first
+    // row, and the true position of cells when the grid skips empty ones.
+    let needs_cells = !axes.is_some_and(|axes| axes.is_complete())
+        || cell_list
+            .iter()
+            .any(|c| c.rowspan > 1 || c.colspan > 1 || (c.is_header && c.row > 0));
 
     let mut table_obj = json!({
         "id": ctx.id,
@@ -104,7 +104,7 @@ pub(super) fn render_table(
         "data": data,
     });
 
-    if has_complex_spans {
+    if needs_cells {
         let cells_json: Vec<Value> = cell_list
             .iter()
             .map(|c| {
@@ -137,6 +137,12 @@ pub(super) fn render_table(
     }
 
     table_obj
+}
+
+fn is_marked_header(cell: &DocumentNode) -> bool {
+    cell.metadata
+        .get("role")
+        .is_some_and(|role| role == "header")
 }
 
 struct CellInfo {

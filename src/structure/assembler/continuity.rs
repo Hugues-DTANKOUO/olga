@@ -4,21 +4,14 @@ impl Assembler {
     pub(super) fn on_page_boundary(&mut self, next_page_prims: &[Primitive], next_page: u32) {
         let first_role = self.first_content_role(next_page_prims);
 
-        if self.open_table.is_some() {
-            match &first_role {
-                Some(
-                    PrimaryRole::TableCell { .. }
-                    | PrimaryRole::TableCellContinuation { .. }
-                    | PrimaryRole::ContainedInTable { .. },
-                ) => {
-                    self.detect_and_mark_repeated_header(next_page_prims, next_page);
-                    if let Some(ref mut table) = self.open_table {
-                        table.continuation_row_base = None;
-                    }
+        if !self.open_tables.is_empty() {
+            if self.tables_continue_on(next_page_prims) {
+                self.detect_and_mark_repeated_header(next_page_prims, next_page);
+                for table in &mut self.open_tables {
+                    table.continuation_row_base = None;
                 }
-                _ => {
-                    self.close_table();
-                }
+            } else {
+                self.close_tables();
             }
         }
 
@@ -53,17 +46,50 @@ impl Assembler {
         }
     }
 
-    pub(super) fn first_content_role<'b>(&self, prims: &'b [Primitive]) -> Option<PrimaryRole<'b>> {
-        for prim in prims {
-            let role = Self::classify(prim);
-            match role {
-                PrimaryRole::PageHeader { .. }
-                | PrimaryRole::PageFooter { .. }
-                | PrimaryRole::DecorationBare => continue,
-                _ => return Some(role),
+    /// `true` when a page starts inside a table left open by the previous one.
+    ///
+    /// The source says so when it identifies its tables. Otherwise rows must
+    /// carry on from the last one: rows that restart are another table, whose
+    /// cells would be merged into the first.
+    fn tables_continue_on(&self, next_page_prims: &[Primitive]) -> bool {
+        let Some((prim, role)) = self.first_content(next_page_prims) else {
+            return false;
+        };
+        match role {
+            PrimaryRole::TableCell { row, .. } => {
+                let id = prim.table_id();
+                self.open_tables.iter().any(|table| {
+                    table.id == id
+                        && (id.is_some()
+                            || table.cells.keys().last().is_some_and(|&last| row > last))
+                })
             }
+            PrimaryRole::TableCellContinuation { .. } | PrimaryRole::ContainedInTable { .. } => {
+                true
+            }
+            _ => false,
         }
-        None
+    }
+
+    fn first_content<'b>(
+        &self,
+        prims: &'b [Primitive],
+    ) -> Option<(&'b Primitive, PrimaryRole<'b>)> {
+        prims
+            .iter()
+            .map(|prim| (prim, Self::classify(prim)))
+            .find(|(_, role)| {
+                !matches!(
+                    role,
+                    PrimaryRole::PageHeader { .. }
+                        | PrimaryRole::PageFooter { .. }
+                        | PrimaryRole::DecorationBare
+                )
+            })
+    }
+
+    pub(super) fn first_content_role<'b>(&self, prims: &'b [Primitive]) -> Option<PrimaryRole<'b>> {
+        self.first_content(prims).map(|(_, role)| role)
     }
 
     pub(super) fn should_merge_paragraph(&self, next_page_prims: &[Primitive]) -> bool {
@@ -166,9 +192,8 @@ impl Assembler {
         next_page_prims: &[Primitive],
         next_page: u32,
     ) {
-        let table = match &mut self.open_table {
-            Some(t) => t,
-            None => return,
+        let Some(table) = self.open_tables.last_mut() else {
+            return;
         };
 
         let header_row = match table.cells.get(&0) {
@@ -213,7 +238,7 @@ impl Assembler {
     }
 
     pub fn open_table_column_positions(&self) -> Option<Vec<f32>> {
-        let table = self.open_table.as_ref()?;
+        let table = self.open_tables.last()?;
         let mut xs: Vec<f32> = Vec::new();
         for row_cells in table.cells.values() {
             for cell in row_cells.values() {

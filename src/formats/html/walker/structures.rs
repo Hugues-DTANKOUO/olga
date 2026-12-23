@@ -104,6 +104,7 @@ pub(super) fn walk_list_item(
             depth,
             ordered,
             list_group: None,
+            number: None,
         }));
         primitives.emit(primitive);
     }
@@ -240,6 +241,7 @@ pub(super) fn walk_table_cell(
         let order = state.next_order();
         let hint = if effective_header {
             SemanticHint::from_format(HintKind::TableHeader {
+                row: 0,
                 col,
                 rowspan,
                 colspan,

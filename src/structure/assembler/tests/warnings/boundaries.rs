@@ -72,6 +72,7 @@ fn list_closes_at_page_boundary_when_no_list_on_next_page() {
                 depth: 0,
                 ordered: false,
                 list_group: None,
+                number: None,
             },
         ),
         hinted(
@@ -80,6 +81,7 @@ fn list_closes_at_page_boundary_when_no_list_on_next_page() {
                 depth: 0,
                 ordered: false,
                 list_group: None,
+                number: None,
             },
         ),
     ];

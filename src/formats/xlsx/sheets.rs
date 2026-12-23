@@ -1,55 +1,38 @@
-//! Sheet-level processing: cell iteration, native SpreadsheetML metadata parsing,
-//! and primitive emission.
+//! Workbook-level processing: locates the parts of a workbook and walks its
+//! sheets.
 
+use std::collections::HashMap;
 use std::io::Cursor;
 
-use calamine::{Reader, Xlsx};
-
 use crate::error::{IdpError, IdpResult, Warning, WarningKind};
+use crate::formats::package::{Package, decode_xml};
 use crate::pipeline::PrimitiveSink;
 
-use self::emit::{process_sheet_raw, process_sheet_with_workbook};
+use self::emit::{Ordinals, emit_sheet};
 use self::metadata::{
     parse_relationship_targets, parse_sheet_native_metadata, parse_workbook_sheet_descriptors,
-    read_zip_entry_raw, resolve_relationship_target,
+    read_zip_entry_optional, read_zip_entry_raw, relationships_path_for_part,
+    resolve_relationship_target,
 };
-use self::raw::determine_sheet_value_mode;
-use super::types::SheetNativeMetadata;
+use self::raw::read_sheet_cells;
 use super::workbook_support::{
-    WorkbookStyleProfile, load_shared_strings, load_workbook_style_profile,
-    parse_workbook_date_1904,
+    WorkbookStyleProfile, parse_shared_strings, parse_style_profile, parse_workbook_date_1904,
 };
 
 mod emit;
 mod metadata;
 mod raw;
 
+/// Most text extracted from one workbook.
+///
+/// Cells refer to shared strings by index, so a small file can ask for the
+/// same long string a million times.
+const MAX_TEXT_BYTES: usize = 512 << 20;
+
 #[derive(Debug, Clone)]
 struct SheetDescriptor {
     name: String,
     relationship_id: String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SheetValueMode {
-    RawXmlStreaming,
-    WorkbookDecoder,
-}
-
-#[derive(Debug, Clone)]
-struct SheetProcessingEntry {
-    name: String,
-    path: Option<String>,
-    native_metadata: SheetNativeMetadata,
-    value_mode: SheetValueMode,
-    uses_shared_strings: bool,
-}
-
-#[derive(Debug, Default)]
-struct SheetProcessingPlan {
-    sheets: Vec<SheetProcessingEntry>,
-    date_1904: bool,
-    style_profile: WorkbookStyleProfile,
 }
 
 #[derive(Debug, Clone)]
@@ -62,284 +45,185 @@ struct PendingSheetHyperlink {
     location: Option<String>,
 }
 
-struct RawSheetDecodeContext<'a> {
-    page: u32,
-    shared_strings: &'a [String],
+/// What cells need from the workbook to be rendered.
+#[derive(Debug, Default)]
+struct WorkbookContext {
+    shared_strings: Vec<String>,
+    styles: WorkbookStyleProfile,
     date_1904: bool,
-    style_profile: &'a WorkbookStyleProfile,
-    warnings: &'a mut Vec<Warning>,
-    source_order: &'a mut u64,
 }
 
-// ---------------------------------------------------------------------------
-// Public entry point
-// ---------------------------------------------------------------------------
-
-/// Process all sheets and emit Primitives.
+/// Process all sheets and emit Primitives. Returns the number of sheets.
 pub(crate) fn process_sheets(
     data: &[u8],
     primitives: &mut impl PrimitiveSink,
     warnings: &mut Vec<Warning>,
-) -> IdpResult<(u32, Option<String>)> {
-    let processing_plan = build_sheet_processing_plan(data, warnings);
-    let mut source_order: u64 = 0;
-    let has_streaming_sheets = processing_plan
-        .sheets
-        .iter()
-        .any(|sheet| matches!(sheet.value_mode, SheetValueMode::RawXmlStreaming));
-    let needs_workbook_decoder = processing_plan.sheets.is_empty()
-        || processing_plan
-            .sheets
-            .iter()
-            .any(|sheet| matches!(sheet.value_mode, SheetValueMode::WorkbookDecoder));
+) -> IdpResult<u32> {
+    let mut archive = open_archive(data)?;
+    let (workbook_path, workbook_xml) = find_workbook(&mut archive, warnings)?;
+    let sheets = sheet_descriptors(&workbook_path, &workbook_xml)?;
 
-    let mut workbook: Option<Xlsx<_>> = if needs_workbook_decoder {
-        Some(
-            Xlsx::new(Cursor::new(data))
-                .map_err(|e| IdpError::UnsupportedFormat(format!("Not a valid XLSX: {e}")))?,
-        )
-    } else {
-        None
-    };
-
-    if processing_plan.sheets.is_empty() {
-        let workbook = workbook.as_mut().ok_or_else(|| IdpError::Decode {
-            context: "xlsx sheet processing".to_string(),
-            message: "Workbook decoder missing for fallback XLSX processing".to_string(),
-        })?;
-        let sheet_names = workbook.sheet_names().to_vec();
-        let sheet_count = sheet_names.len() as u32;
-
-        for (page, sheet_name) in sheet_names.iter().enumerate() {
-            let sheet = SheetProcessingEntry {
-                name: sheet_name.clone(),
-                path: None,
-                native_metadata: SheetNativeMetadata::default(),
-                value_mode: SheetValueMode::WorkbookDecoder,
-                uses_shared_strings: false,
-            };
-            process_sheet_with_workbook(
-                workbook,
-                &sheet,
-                page as u32,
-                primitives,
-                warnings,
-                &mut source_order,
-            );
-        }
-
-        return Ok((sheet_count, None));
-    }
-
-    let mut raw_archive = if has_streaming_sheets {
-        Some(
-            zip::ZipArchive::new(Cursor::new(data))
-                .map_err(|e| IdpError::UnsupportedFormat(format!("Not a valid XLSX ZIP: {e}")))?,
-        )
-    } else {
-        None
-    };
-
-    let any_streaming_shared_strings = processing_plan.sheets.iter().any(|sheet| {
-        sheet.uses_shared_strings && matches!(sheet.value_mode, SheetValueMode::RawXmlStreaming)
-    });
-    let shared_strings = if any_streaming_shared_strings {
-        let archive = raw_archive.as_mut().ok_or_else(|| IdpError::Decode {
-            context: "xlsx shared strings loading".to_string(),
-            message: "Raw XLSX archive missing while streaming sheets require shared strings"
-                .to_string(),
-        })?;
-        load_shared_strings(archive).ok()
-    } else {
-        None
-    };
-
-    let sheet_count = processing_plan.sheets.len() as u32;
-    for (page, sheet) in processing_plan.sheets.iter().enumerate() {
-        let page = page as u32;
-        let used_streaming = if matches!(sheet.value_mode, SheetValueMode::RawXmlStreaming)
-            && sheet.path.is_some()
-            && raw_archive.is_some()
-            && (!sheet.uses_shared_strings || shared_strings.is_some())
-        {
-            let mut buffered = Vec::new();
-            let mut tentative_source_order = source_order;
-            let streamed = raw_archive.as_mut().is_some_and(|archive| {
-                let mut raw_ctx = RawSheetDecodeContext {
-                    page,
-                    shared_strings: shared_strings.as_deref().unwrap_or(&[]),
-                    date_1904: processing_plan.date_1904,
-                    style_profile: &processing_plan.style_profile,
-                    warnings,
-                    source_order: &mut tentative_source_order,
-                };
-                process_sheet_raw(archive, sheet, &mut raw_ctx, &mut buffered).is_ok()
+    let rels_path = relationships_path_for_part(&workbook_path);
+    let rels = read_zip_entry_raw(&mut archive, &rels_path, None, warnings).unwrap_or_default();
+    let mut targets = |kind: &str| -> HashMap<String, String> {
+        let mut targets = parse_relationship_targets(&rels, Some(kind)).unwrap_or_else(|e| {
+            warnings.push(Warning {
+                kind: WarningKind::MalformedContent,
+                message: format!("Failed to parse {rels_path}: {e}"),
+                page: None,
             });
-            if streamed {
-                source_order = tentative_source_order;
-                for primitive in buffered {
-                    primitives.emit(primitive);
-                }
+            HashMap::new()
+        });
+        for target in targets.values_mut() {
+            *target = resolve_relationship_target(&workbook_path, target);
+        }
+        targets
+    };
+    let worksheets = targets("/worksheet");
+    let shared_strings = targets("/sharedStrings").into_values().next();
+    let styles = targets("/styles").into_values().next();
+    // Sheets that hold a chart or a dialog, and no cells.
+    let mut without_cells = targets("/chartsheet");
+    without_cells.extend(targets("/dialogsheet"));
+
+    let shared_strings = shared_strings
+        .unwrap_or_else(|| resolve_relationship_target(&workbook_path, "sharedStrings.xml"));
+    let styles =
+        styles.unwrap_or_else(|| resolve_relationship_target(&workbook_path, "styles.xml"));
+    let workbook = WorkbookContext {
+        shared_strings: load_part(
+            &mut archive,
+            &shared_strings,
+            parse_shared_strings,
+            warnings,
+        ),
+        styles: load_part(
+            &mut archive,
+            &styles,
+            |xml, styles| {
+                *styles = parse_style_profile(xml)?;
+                Ok(())
+            },
+            warnings,
+        ),
+        date_1904: parse_workbook_date_1904(&workbook_xml),
+    };
+
+    let mut ordinals = Ordinals::default();
+    let mut text_budget = MAX_TEXT_BYTES;
+    for (page, sheet) in (0u32..).zip(&sheets) {
+        let Some(path) = worksheets.get(&sheet.relationship_id) else {
+            if !without_cells.contains_key(&sheet.relationship_id) {
+                warnings.push(Warning {
+                    kind: WarningKind::UnresolvedRelationship,
+                    message: format!(
+                        "Worksheet relationship '{}' for sheet '{}' could not be resolved",
+                        sheet.relationship_id, sheet.name
+                    ),
+                    page: Some(page),
+                });
             }
-            streamed
-        } else {
-            false
-        };
-
-        if used_streaming {
             continue;
-        }
-
-        if let Some(workbook) = workbook.as_mut() {
-            process_sheet_with_workbook(
-                workbook,
-                sheet,
-                page,
-                primitives,
-                warnings,
-                &mut source_order,
-            );
-        } else {
-            return Err(IdpError::Decode {
-                context: "xlsx sheet processing".to_string(),
-                message: format!(
-                    "Sheet '{}' required workbook-decoder fallback, but no workbook decoder was available",
-                    sheet.name
-                ),
+        };
+        let Some(xml) = read_zip_entry_raw(&mut archive, path, Some(page), warnings) else {
+            warnings.push(Warning {
+                kind: WarningKind::PartialExtraction,
+                message: format!("Sheet '{}' has no readable content", sheet.name),
+                page: Some(page),
             });
-        }
+            continue;
+        };
+        let xml = decode_xml(&xml);
+        let metadata = parse_sheet_native_metadata(
+            &mut archive,
+            &workbook_path,
+            &sheet.name,
+            path,
+            &xml,
+            page,
+            warnings,
+        );
+        let cells = read_sheet_cells(
+            &xml,
+            &sheet.name,
+            page,
+            &workbook,
+            &mut text_budget,
+            warnings,
+        );
+        emit_sheet(
+            page,
+            &sheet.name,
+            metadata,
+            cells,
+            &mut ordinals,
+            primitives,
+            warnings,
+        );
     }
-
-    Ok((sheet_count, None))
-}
-
-pub(crate) fn inspect_workbook_sheet_count(data: &[u8]) -> IdpResult<u32> {
-    let cursor = Cursor::new(data);
-    let mut archive = zip::ZipArchive::new(cursor)
-        .map_err(|e| IdpError::UnsupportedFormat(format!("Not a valid XLSX ZIP: {e}")))?;
-
-    let workbook_xml = read_zip_entry_raw(&mut archive, "xl/workbook.xml", None, &mut Vec::new())
-        .ok_or_else(|| IdpError::MissingPart("xl/workbook.xml".to_string()))?;
-    let sheets = parse_workbook_sheet_descriptors(&workbook_xml).map_err(|e| IdpError::Decode {
-        context: "xlsx workbook inspection".to_string(),
-        message: format!("Failed to parse xl/workbook.xml: {e}"),
-    })?;
 
     Ok(sheets.len() as u32)
 }
 
-// ---------------------------------------------------------------------------
-// Native SpreadsheetML metadata parsing from raw ZIP
-// ---------------------------------------------------------------------------
-
-fn build_sheet_processing_plan(data: &[u8], warnings: &mut Vec<Warning>) -> SheetProcessingPlan {
-    let mut plan = SheetProcessingPlan::default();
-    let cursor = Cursor::new(data);
-    let mut archive = match zip::ZipArchive::new(cursor) {
-        Ok(archive) => archive,
-        Err(e) => {
-            warnings.push(Warning {
-                kind: WarningKind::PartialExtraction,
-                message: format!(
-                    "Failed to reopen XLSX ZIP for sheet metadata parsing: {}",
-                    e
-                ),
-                page: None,
-            });
-            return plan;
-        }
-    };
-
-    let workbook_xml = match read_zip_entry_raw(&mut archive, "xl/workbook.xml", None, warnings) {
-        Some(xml) => xml,
-        None => return plan,
-    };
-    plan.date_1904 = parse_workbook_date_1904(&workbook_xml);
-    let workbook_rels =
-        match read_zip_entry_raw(&mut archive, "xl/_rels/workbook.xml.rels", None, warnings) {
-            Some(xml) => xml,
-            None => return plan,
-        };
-    plan.style_profile = load_workbook_style_profile(&mut archive, warnings).unwrap_or_default();
-
-    let sheets = match parse_workbook_sheet_descriptors(&workbook_xml) {
-        Ok(sheets) => sheets,
-        Err(e) => {
-            warnings.push(Warning {
-                kind: WarningKind::MalformedContent,
-                message: format!("Failed to parse xl/workbook.xml: {}", e),
-                page: None,
-            });
-            return plan;
-        }
-    };
-
-    let workbook_targets = match parse_relationship_targets(&workbook_rels, Some("worksheet")) {
-        Ok(targets) => targets,
-        Err(e) => {
-            warnings.push(Warning {
-                kind: WarningKind::MalformedContent,
-                message: format!("Failed to parse xl/_rels/workbook.xml.rels: {}", e),
-                page: None,
-            });
-            return plan;
-        }
-    };
-
-    for (page, sheet) in sheets.iter().enumerate() {
-        let mut entry = SheetProcessingEntry {
-            name: sheet.name.clone(),
-            path: None,
-            native_metadata: SheetNativeMetadata::default(),
-            value_mode: SheetValueMode::WorkbookDecoder,
-            uses_shared_strings: false,
-        };
-
-        let Some(target) = workbook_targets.get(&sheet.relationship_id) else {
-            warnings.push(Warning {
-                kind: WarningKind::UnresolvedRelationship,
-                message: format!(
-                    "Worksheet relationship '{}' for sheet '{}' could not be resolved",
-                    sheet.relationship_id, sheet.name
-                ),
-                page: Some(page as u32),
-            });
-            plan.sheets.push(entry);
-            continue;
-        };
-
-        let sheet_path = resolve_relationship_target("xl/workbook.xml", target);
-        entry.path = Some(sheet_path.clone());
-        let sheet_xml =
-            match read_zip_entry_raw(&mut archive, &sheet_path, Some(page as u32), warnings) {
-                Some(xml) => xml,
-                None => {
-                    plan.sheets.push(entry);
-                    continue;
-                }
-            };
-
-        entry.native_metadata = parse_sheet_native_metadata(
-            &mut archive,
-            &sheet.name,
-            &sheet_path,
-            &sheet_xml,
-            page as u32,
-            warnings,
-        );
-        let (value_mode, uses_shared_strings) =
-            determine_sheet_value_mode(&sheet_xml, &plan.style_profile);
-        entry.value_mode = value_mode;
-        entry.uses_shared_strings = uses_shared_strings;
-        plan.sheets.push(entry);
-    }
-
-    plan
+pub(crate) fn inspect_workbook_sheet_count(data: &[u8]) -> IdpResult<u32> {
+    let mut archive = open_archive(data)?;
+    let (path, xml) = find_workbook(&mut archive, &mut Vec::new())?;
+    Ok(sheet_descriptors(&path, &xml)?.len() as u32)
 }
 
-// ---------------------------------------------------------------------------
-// Unit tests
-// ---------------------------------------------------------------------------
+fn open_archive(data: &[u8]) -> IdpResult<Package<'_>> {
+    zip::ZipArchive::new(Cursor::new(data))
+        .map_err(|e| IdpError::UnsupportedFormat(format!("Not a valid XLSX ZIP: {e}")))
+}
+
+/// Locate and read the workbook part.
+///
+/// Its usual name is a convention: the package relationships are what names it.
+fn find_workbook(
+    archive: &mut Package<'_>,
+    warnings: &mut Vec<Warning>,
+) -> IdpResult<(String, Vec<u8>)> {
+    const USUAL_PATH: &str = "xl/workbook.xml";
+    let declared = read_zip_entry_optional(archive, "_rels/.rels", None, warnings)
+        .and_then(|rels| parse_relationship_targets(&rels, Some("/officeDocument")).ok())
+        .and_then(|targets| targets.into_values().next())
+        .map(|target| resolve_relationship_target("", &target));
+    for path in declared.into_iter().chain([USUAL_PATH.to_string()]) {
+        if let Some(xml) = read_zip_entry_optional(archive, &path, None, warnings) {
+            return Ok((path, xml));
+        }
+    }
+    Err(IdpError::MissingPart(USUAL_PATH.to_string()))
+}
+
+fn sheet_descriptors(path: &str, xml: &[u8]) -> IdpResult<Vec<SheetDescriptor>> {
+    parse_workbook_sheet_descriptors(xml).map_err(|e| IdpError::Decode {
+        context: "xlsx workbook".to_string(),
+        message: format!("Failed to parse {path}: {e}"),
+    })
+}
+
+/// Read and parse a part the workbook can do without. A syntax error keeps
+/// what was parsed before it.
+fn load_part<T: Default>(
+    archive: &mut Package<'_>,
+    path: &str,
+    parse: impl FnOnce(&[u8], &mut T) -> Result<(), quick_xml::Error>,
+    warnings: &mut Vec<Warning>,
+) -> T {
+    let mut parsed = T::default();
+    let Some(xml) = read_zip_entry_optional(archive, path, None, warnings) else {
+        return parsed;
+    };
+    if let Err(error) = parse(&xml, &mut parsed) {
+        warnings.push(Warning {
+            kind: WarningKind::MalformedContent,
+            message: format!("Failed to parse {path}: {error}"),
+            page: None,
+        });
+    }
+    parsed
+}
 
 #[cfg(test)]
 mod tests;

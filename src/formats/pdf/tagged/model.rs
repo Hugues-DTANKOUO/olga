@@ -304,13 +304,16 @@ pub(crate) enum ImageAltBinding {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TableState {
+    /// Ordinal of the table in the structure tree.
+    pub(super) id: u32,
     pub(super) next_row: u32,
     pub(super) current_row: Option<RowState>,
 }
 
 impl TableState {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(id: u32) -> Self {
         Self {
+            id,
             next_row: 0,
             current_row: None,
         }
@@ -325,6 +328,7 @@ pub(crate) struct RowState {
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct TableCellContext {
+    pub(super) table: u32,
     pub(super) row: u32,
     pub(super) col: u32,
     pub(super) rowspan: u32,
@@ -352,6 +356,7 @@ pub(crate) struct ListContext {
 pub(crate) struct TraversalState {
     pub(super) block_stack: Vec<BlockSemantic>,
     pub(super) table_stack: Vec<TableState>,
+    pub(super) table_count: u32,
     pub(super) list_stack: Vec<ListContext>,
     pub(super) link_stack: Vec<SemanticHint>,
     pub(super) active_cell: Option<TableCellContext>,

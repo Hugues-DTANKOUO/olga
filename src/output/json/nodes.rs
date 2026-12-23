@@ -136,7 +136,7 @@ pub(super) fn render_node(node: &DocumentNode, counter: &mut ElementCounter) -> 
             })
         }
         NodeKind::ListItem { text } => {
-            json!({
+            let mut item = json!({
                 "id": id,
                 "type": "list_item",
                 "text": text,
@@ -144,7 +144,11 @@ pub(super) fn render_node(node: &DocumentNode, counter: &mut ElementCounter) -> 
                 "page": page,
                 "confidence": round2(node.confidence),
                 "source": source_str,
-            })
+            });
+            if let Some(number) = node.metadata.get("number") {
+                item["number"] = json!(number.parse::<i32>().ok());
+            }
+            item
         }
         NodeKind::Image { alt_text, format } => {
             json!({

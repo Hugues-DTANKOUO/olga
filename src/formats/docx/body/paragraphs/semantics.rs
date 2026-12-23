@@ -107,6 +107,7 @@ pub(super) fn resolve_docx_paragraph_container_hints(
             depth: para.num_level.unwrap_or(0),
             ordered: list.is_ordered,
             list_group: None,
+            number: None,
         }));
     }
 

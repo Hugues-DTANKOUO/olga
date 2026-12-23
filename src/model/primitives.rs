@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 
 use super::geometry::{BoundingBox, Point};
-use super::hints::{HintSource, SemanticHint};
+use super::hints::{HintKind, HintSource, SemanticHint};
 use super::provenance::{GeometryProvenance, GeometrySpace, ValueOrigin};
 
 // ---------------------------------------------------------------------------
@@ -230,6 +230,15 @@ impl Primitive {
             source_order,
             GeometryProvenance::synthetic(space),
         )
+    }
+
+    /// Id of the table this primitive's cell hint belongs to, if the source
+    /// identifies it (see [`HintKind::InTable`]).
+    pub fn table_id(&self) -> Option<u32> {
+        self.hints.iter().find_map(|hint| match hint.kind {
+            HintKind::InTable { id } => Some(id),
+            _ => None,
+        })
     }
 
     /// Add a semantic hint to this primitive.

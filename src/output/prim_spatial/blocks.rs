@@ -29,15 +29,30 @@ pub(super) enum BlockStory {
     Sidebar,
 }
 
+/// Position of a block in a table.
+#[derive(Clone, Copy)]
+pub(super) struct Cell {
+    pub(super) table: Option<u32>,
+    pub(super) row: u32,
+    pub(super) col: u32,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ListItem {
+    pub(super) depth: u8,
+    pub(super) ordered: bool,
+    pub(super) group: Option<u32>,
+    pub(super) number: Option<i32>,
+}
+
 /// A text block extracted from a primitive, with semantic info from hints.
 pub(super) struct Block {
     pub(super) text: String,
     pub(super) is_bold: bool,
     pub(super) is_italic: bool,
     pub(super) heading_level: u8,
-    pub(super) table_cell: Option<(u32, u32)>,
-    pub(super) is_list_item: bool,
-    pub(super) list_ordered: bool,
+    pub(super) cell: Option<Cell>,
+    pub(super) list_item: Option<ListItem>,
     pub(super) link_url: Option<String>,
     pub(super) story: BlockStory,
 }
@@ -66,9 +81,8 @@ pub(super) fn extract_blocks(prims: &[&Primitive]) -> Vec<Block> {
         };
 
         let mut heading_level: u8 = 0;
-        let mut table_cell: Option<(u32, u32)> = None;
-        let mut is_list_item = false;
-        let mut list_ordered = false;
+        let mut position: Option<(u32, u32)> = None;
+        let mut list_item: Option<ListItem> = None;
         let mut link_url: Option<String> = None;
         // Default story is Body; a chrome hint upgrades it. If a primitive
         // carries several chrome hints we pick the most specific in
@@ -81,11 +95,21 @@ pub(super) fn extract_blocks(prims: &[&Primitive]) -> Vec<Block> {
         for hint in &prim.hints {
             match &hint.kind {
                 HintKind::Heading { level } => heading_level = *level,
-                HintKind::TableCell { row, col, .. } => table_cell = Some((*row, *col)),
-                HintKind::TableHeader { col, .. } => table_cell = Some((0, *col)),
-                HintKind::ListItem { ordered, .. } => {
-                    is_list_item = true;
-                    list_ordered = *ordered;
+                HintKind::TableCell { row, col, .. } | HintKind::TableHeader { row, col, .. } => {
+                    position = Some((*row, *col));
+                }
+                HintKind::ListItem {
+                    depth,
+                    ordered,
+                    list_group,
+                    number,
+                } => {
+                    list_item = Some(ListItem {
+                        depth: *depth,
+                        ordered: *ordered,
+                        group: *list_group,
+                        number: *number,
+                    });
                 }
                 HintKind::Link { url } => link_url = Some(url.clone()),
                 HintKind::PageHeader if story == BlockStory::Body => {
@@ -109,9 +133,12 @@ pub(super) fn extract_blocks(prims: &[&Primitive]) -> Vec<Block> {
             is_bold,
             is_italic,
             heading_level,
-            table_cell,
-            is_list_item,
-            list_ordered,
+            cell: position.map(|(row, col)| Cell {
+                table: prim.table_id(),
+                row,
+                col,
+            }),
+            list_item,
             link_url,
             story,
         });

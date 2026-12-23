@@ -98,21 +98,131 @@ fn inline_strings_skip_layout_whitespace_and_phonetic_guides() {
     assert_eq!(cells(&result)[0].0, "東京");
 }
 
+fn texts(result: &DecodeResult) -> Vec<String> {
+    cells(result).into_iter().map(|(text, _)| text).collect()
+}
+
+fn warned(result: &DecodeResult, text: &str) -> bool {
+    result.warnings.iter().any(|w| w.message.contains(text))
+}
+
 #[test]
-fn the_fallback_decoder_keeps_absolute_positions() {
-    // An unknown cell type sends the sheet through the workbook decoder,
-    // whose range starts at the first used cell.
+fn an_unreadable_cell_costs_only_itself() {
     let result = decode_sheet(
         r#"<sheetData>
-  <row r="3"><c r="C3"><v>10</v></c><c r="D3"><v>20</v></c></row>
-  <row r="4"><c r="C4"><v>30</v></c></row>
-  <row r="9"><c r="A9" t="future"/></row>
-</sheetData><mergeCells count="1"><mergeCell ref="C4:D5"/></mergeCells>"#,
+  <row r="3"><c r="C3"><v>10</v></c><c r="D3" t="future"><v>20</v></c></row>
+  <row r="4"><c r="?!"><v>99</v></c><c r="C4"><v>30</v></c><c r="D4" t="s"><v>7</v></c></row>
+  <row r="5"><c r="A5"><v><![CDATA[40]]></v></c></row>
+  <row r="6"><c r="A6"><v>50</v></c><c r="B6"><v>60</v></wrong></c></row>
+</sheetData>"#,
         &[],
     );
     assert_eq!(position(&result, "10"), (2, 2));
     assert_eq!(position(&result, "20"), (2, 3));
     assert_eq!(position(&result, "30"), (3, 2));
+    assert_eq!(texts(&result), ["10", "20", "30", "40", "50"]);
+    for problem in ["'future'", "'?!'", "index '7'", "ill-formed"] {
+        assert!(warned(&result, problem), "{problem}: {:?}", result.warnings);
+    }
+}
+
+#[test]
+fn rows_without_a_number_are_counted_even_when_empty() {
+    let result = decode_sheet(
+        "<sheetData><row><c><v>1</v></c></row><row/><row><c/><c><v>2</v></c></row></sheetData>",
+        &[],
+    );
+    assert_eq!(position(&result, "2"), (2, 1));
+}
+
+#[test]
+fn escaped_characters_are_decoded() {
+    let result = decode_sheet(
+        r#"<sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>caf_x00E9_ _x005F_x0041_</t></is></c></row></sheetData>"#,
+        &[],
+    );
+    assert_eq!(texts(&result), ["café _x0041_"]);
+}
+
+/// Two declared tables, with a title, a side note and a total around them.
+fn sheet_with_tables() -> DecodeResult {
+    let cell = |reference: &str, text: &str| {
+        format!(r#"<c r="{reference}" t="inlineStr"><is><t>{text}</t></is></c>"#)
+    };
+    let rows = [
+        vec![("A1", "Title")],
+        vec![("A3", "Name"), ("B3", "Age"), ("D3", "City")],
+        vec![("A4", "Ann"), ("B4", "41"), ("D4", "Lyon")],
+        vec![("A6", "Total"), ("B6", "1")],
+    ];
+    let body: String = rows
+        .iter()
+        .map(|row| {
+            let cells: String = row.iter().map(|(r, t)| cell(r, t)).collect();
+            format!(r#"<row r="{}">{cells}</row>"#, &row[0].0[1..])
+        })
+        .collect();
+    let rels = format!(
+        r#"<Relationships><Relationship Id="t1" Type="{REL}/table" Target="../tables/table1.xml"/><Relationship Id="t2" Type="{REL}/table" Target="../tables/table2.xml"/></Relationships>"#
+    );
+    decode_sheet(
+        &format!(
+            r#"<sheetData>{body}</sheetData><tableParts count="2"><tablePart r:id="t1"/><tablePart r:id="t2"/></tableParts>"#
+        ),
+        &[
+            ("xl/worksheets/_rels/sheet1.xml.rels", &rels),
+            ("xl/tables/table1.xml", r#"<table ref="A3:B4"/>"#),
+            ("xl/tables/table2.xml", r#"<table ref="D3:D4"/>"#),
+        ],
+    )
+}
+
+#[test]
+fn declared_tables_and_what_surrounds_them_stay_apart() {
+    let result = sheet_with_tables();
+    let markdown = olga::output::prim_spatial::render_markdown(&result.primitives);
+    let expected = "\
+# S
+
+Title
+
+| **Name** | **Age** |
+| -------- | ------- |
+| Ann      | 41      |
+
+| **City** |
+| -------- |
+| Lyon     |
+
+| Total | 1   |
+| ----- | --- |
+";
+    assert_eq!(markdown, expected);
+
+    let structure = olga::structure::StructureEngine::new(Default::default()).structure(result);
+    let tables: Vec<_> = structure
+        .root
+        .children
+        .iter()
+        .flat_map(|section| std::iter::once(section).chain(&section.children))
+        .filter(|node| matches!(node.kind, olga::model::NodeKind::Table { .. }))
+        .map(|table| {
+            table
+                .children
+                .iter()
+                .flat_map(|row| &row.children)
+                .filter_map(|cell| cell.text().map(str::to_string))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(
+        tables,
+        [
+            vec!["Name", "Age", "Ann", "41"],
+            vec!["City", "Lyon"],
+            vec!["Total", "1"],
+        ]
+    );
 }
 
 #[test]

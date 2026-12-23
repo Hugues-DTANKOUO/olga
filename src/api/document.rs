@@ -539,7 +539,7 @@ impl DocumentInner {
             #[cfg(not(feature = "pdf"))]
             Format::Pdf => BTreeMap::new(),
             Format::Docx | Format::Xlsx => match self.decode() {
-                Ok(dr) => render_primitives_by_page(&dr.primitives, &dr.metadata, kind),
+                Ok(dr) => render_primitives_by_page(&dr.primitives, kind),
                 Err(_) => BTreeMap::new(),
             },
             Format::Html | Format::Other(_) => match self.decode() {
@@ -628,66 +628,15 @@ fn render_pdf_by_page(data: &[u8], kind: RenderKind) -> BTreeMap<usize, String> 
     out
 }
 
-/// Render DOCX / XLSX per page by filtering primitives down to one page and
-/// calling the primitive-level spatial renderer once per page.
+/// Render DOCX / XLSX per page, keyed by 1-based page number.
 fn render_primitives_by_page(
     primitives: &[Primitive],
-    metadata: &DocumentMetadata,
     kind: RenderKind,
 ) -> BTreeMap<usize, String> {
-    let mut out = BTreeMap::new();
-    // Iterate the union of `metadata.page_count` and the set of page
-    // indices that primitives actually occupy. The DOCX decoder enforces
-    // `page_count >= max(p.page) + 1` as an invariant, so in practice the
-    // two agree; this union is the defensive case for any future decoder
-    // (or bug) that might under-report and would otherwise drop content
-    // silently. See the companion comment in `output::prim_spatial`.
-    let max_prim_page = primitives.iter().map(|p| p.page).max();
-    let page_upper_exclusive = match (metadata.page_count, max_prim_page) {
-        (0, None) => 0,
-        (n, None) => n,
-        (n, Some(m)) => n.max(m + 1),
-    };
-    for page_idx in 0..page_upper_exclusive {
-        // Collect primitives that live on this page and rebase them to page 0
-        // so the renderer sees a single-page document.
-        let mut page_prims: Vec<Primitive> = primitives
-            .iter()
-            .filter(|p| p.page == page_idx)
-            .cloned()
-            .collect();
-        if page_prims.is_empty() {
-            continue;
-        }
-        for p in &mut page_prims {
-            p.page = 0;
-        }
-
-        // Shape a per-page metadata clone so render_impl's `for 0..page_count`
-        // emits exactly this page.
-        let mut page_meta = metadata.clone();
-        page_meta.page_count = 1;
-        if !page_meta.page_dimensions.is_empty() {
-            let dims = page_meta
-                .page_dimensions
-                .get(page_idx as usize)
-                .copied()
-                .unwrap_or(page_meta.page_dimensions[0]);
-            page_meta.page_dimensions = vec![dims];
-        }
-
-        let rendered = match kind {
-            RenderKind::Text => prim_spatial::render_text(&page_prims, &page_meta),
-            RenderKind::Markdown => prim_spatial::render_markdown(&page_prims, &page_meta),
-        };
-        // Trim trailing newline noise introduced by the renderer's final
-        // `.push('\n')`; we keep content unambiguous for the map view.
-        let trimmed = rendered.trim_end().to_string();
-        if !trimmed.is_empty() {
-            out.insert(page_idx as usize + 1, trimmed);
-        }
-    }
-    out
+    prim_spatial::render_pages(primitives, matches!(kind, RenderKind::Markdown))
+        .into_iter()
+        .map(|(page, content)| (page as usize + 1, content))
+        .collect()
 }
 
 /// HTML flows as a single logical page. Use the tree-based renderers directly
