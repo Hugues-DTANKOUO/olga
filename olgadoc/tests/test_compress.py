@@ -4,9 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
-
 import olgadoc
+import pytest
 
 
 def test_the_text_survives_compression(pdf_path: Path, tmp_path: Path) -> None:
@@ -20,7 +19,7 @@ def test_the_text_survives_compression(pdf_path: Path, tmp_path: Path) -> None:
 
     path = tmp_path / "compressed.pdf"
     path.write_bytes(compressed)
-    before, after = olgadoc.Document.open(pdf_path), olgadoc.Document.open(path)
+    before, after = (olgadoc.Document.open(str(p)) for p in (pdf_path, path))
     assert after.page_count == before.page_count == report["pages"]
     assert after.text() == before.text()
 
