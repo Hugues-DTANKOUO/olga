@@ -7,6 +7,7 @@ use quick_xml::events::Event;
 use quick_xml::reader::Reader;
 
 use crate::error::{Warning, WarningKind};
+use crate::formats::package::decode_xml;
 use crate::formats::xml_utils::{attr_value, local_name};
 
 use super::rels::read_zip_entry_opt;
@@ -28,7 +29,8 @@ pub(crate) fn parse_numbering(
     let mut abstract_nums: HashMap<String, HashMap<u8, NumberingLevel>> = HashMap::new();
     let mut num_to_abstract: HashMap<String, String> = HashMap::new();
 
-    let mut reader = Reader::from_reader(xml.as_slice());
+    let xml = decode_xml(&xml);
+    let mut reader = Reader::from_str(&xml);
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
 
@@ -41,25 +43,25 @@ pub(crate) fn parse_numbering(
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e)) => {
                 let qn = e.name();
-                let name = local_name(qn.as_ref());
-                match name.as_slice() {
-                    b"abstractNum" => {
+                let name = local_name(qn);
+                match name {
+                    "abstractNum" => {
                         for attr in e.attributes().flatten() {
-                            if local_name(attr.key.as_ref()) == b"abstractNumId" {
+                            if local_name(attr.key) == "abstractNumId" {
                                 current_abstract_id = Some(attr_value(&attr));
                             }
                         }
                     }
-                    b"lvl" => {
+                    "lvl" => {
                         for attr in e.attributes().flatten() {
-                            if local_name(attr.key.as_ref()) == b"ilvl" {
+                            if local_name(attr.key) == "ilvl" {
                                 current_level = attr_value(&attr).parse().ok();
                             }
                         }
                     }
-                    b"num" => {
+                    "num" => {
                         for attr in e.attributes().flatten() {
-                            if local_name(attr.key.as_ref()) == b"numId" {
+                            if local_name(attr.key) == "numId" {
                                 current_num_id = Some(attr_value(&attr));
                             }
                         }
@@ -69,18 +71,18 @@ pub(crate) fn parse_numbering(
             }
             Ok(Event::Empty(ref e)) => {
                 let qn = e.name();
-                let name = local_name(qn.as_ref());
-                match name.as_slice() {
-                    b"numFmt" => {
+                let name = local_name(qn);
+                match name {
+                    "numFmt" => {
                         for attr in e.attributes().flatten() {
-                            if local_name(attr.key.as_ref()) == b"val" {
+                            if local_name(attr.key) == "val" {
                                 current_fmt = Some(attr_value(&attr));
                             }
                         }
                     }
-                    b"abstractNumId" if current_num_id.is_some() => {
+                    "abstractNumId" if current_num_id.is_some() => {
                         for attr in e.attributes().flatten() {
-                            if local_name(attr.key.as_ref()) == b"val"
+                            if local_name(attr.key) == "val"
                                 && let Some(ref nid) = current_num_id
                             {
                                 num_to_abstract.insert(nid.clone(), attr_value(&attr));
@@ -92,9 +94,9 @@ pub(crate) fn parse_numbering(
             }
             Ok(Event::End(ref e)) => {
                 let qn = e.name();
-                let name = local_name(qn.as_ref());
-                match name.as_slice() {
-                    b"lvl" => {
+                let name = local_name(qn);
+                match name {
+                    "lvl" => {
                         if let (Some(abs_id), Some(level), Some(fmt)) =
                             (&current_abstract_id, current_level, &current_fmt)
                         {
@@ -107,10 +109,10 @@ pub(crate) fn parse_numbering(
                         current_level = None;
                         current_fmt = None;
                     }
-                    b"abstractNum" => {
+                    "abstractNum" => {
                         current_abstract_id = None;
                     }
-                    b"num" => {
+                    "num" => {
                         current_num_id = None;
                     }
                     _ => {}

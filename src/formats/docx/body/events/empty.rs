@@ -5,7 +5,7 @@ pub(crate) fn handle_empty_event<S: PrimitiveSink>(
     state: &mut BodyParserState,
     ctx: &mut BodyEventContext<'_, S>,
 ) {
-    let name = local_name(e.name().as_ref());
+    let name = local_name(e.name());
 
     if state.in_del || state.in_mc_choice {
         return;
@@ -14,11 +14,11 @@ pub(crate) fn handle_empty_event<S: PrimitiveSink>(
     if state.in_ppr
         && let Some(ref mut para) = state.para_ctx
     {
-        apply_docx_paragraph_property(para, name.as_slice(), e);
+        apply_docx_paragraph_property(para, name, e);
     }
 
     if state.in_trpr
-        && name.as_slice() == b"tblHeader"
+        && name == "tblHeader"
         && is_w_element(e.name().as_ref())
         && bool_attr(e, true)
         && let Some(table) = state.table_stack.last_mut()
@@ -27,15 +27,15 @@ pub(crate) fn handle_empty_event<S: PrimitiveSink>(
     }
 
     if state.in_tcpr && is_w_element(e.name().as_ref()) {
-        apply_docx_table_property(&mut state.table_stack, name.as_slice(), e);
+        apply_docx_table_property(&mut state.table_stack, name, e);
     }
 
     if state.drawing_depth > 0 {
-        match name.as_slice() {
-            b"docPr" => {
+        match name {
+            "docPr" => {
                 handle_docx_drawing_alt_text(state.current_drawing.as_mut(), e);
             }
-            b"hlinkClick" => {
+            "hlinkClick" => {
                 handle_docx_drawing_hyperlink(
                     state.current_drawing.as_mut(),
                     e,
@@ -56,15 +56,15 @@ pub(crate) fn handle_empty_event<S: PrimitiveSink>(
     if state.in_rpr
         && let Some(ref mut run) = state.run_ctx
     {
-        apply_docx_run_property(run, name.as_slice(), e);
+        apply_docx_run_property(run, name, e);
     }
 
-    handle_page_break(name.as_slice(), e, ctx.current_page, ctx.y_position);
+    handle_page_break(name, e, ctx.current_page, ctx.y_position);
 
     if let Some(ref mut para) = state.para_ctx {
         handle_docx_reference(
             para,
-            name.as_slice(),
+            name,
             e,
             &state.table_stack,
             ctx.part_ctx,
@@ -75,10 +75,10 @@ pub(crate) fn handle_empty_event<S: PrimitiveSink>(
         );
     }
 
-    if name.as_slice() == b"blip" {
+    if name == "blip" {
         for attr in e.attributes().flatten() {
-            let k = local_name(attr.key.as_ref());
-            if k == b"embed" {
+            let k = local_name(attr.key);
+            if k == "embed" {
                 emit_docx_image_for_relationship(
                     &attr_value(&attr),
                     ctx.media,
@@ -100,7 +100,7 @@ pub(crate) fn handle_empty_event<S: PrimitiveSink>(
         }
     }
 
-    if name.as_slice() == b"OLEObject" || name.as_slice() == b"oleObj" {
+    if name == "OLEObject" || name == "oleObj" {
         emit_docx_ole_object(
             state.current_drawing.as_ref(),
             state.para_ctx.as_mut(),

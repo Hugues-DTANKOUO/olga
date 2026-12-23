@@ -24,6 +24,7 @@ use quick_xml::events::Event;
 use quick_xml::reader::Reader;
 
 use crate::error::Warning;
+use crate::formats::package::decode_xml;
 use crate::pipeline::PrimitiveSink;
 
 use self::events::{
@@ -55,7 +56,8 @@ pub(crate) fn parse_body_xml(
     warnings: &mut Vec<Warning>,
     part_ctx: PartContext,
 ) -> bool {
-    let mut reader = Reader::from_reader(xml);
+    let xml = decode_xml(xml);
+    let mut reader = Reader::from_str(&xml);
     reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
     let mut state = BodyParserState::new();

@@ -209,7 +209,7 @@ fn traverse_structure_element(
     if actual_text.is_none() {
         for child in &elem.children {
             match child {
-                StructChild::MarkedContentRef { mcid, page } => {
+                StructChild::MarkedContentRef { mcid, page, .. } => {
                     let page_ctx = page_contexts.entry(*page).or_default();
                     page_ctx.merge_metadata(*mcid, &metadata);
                     page_ctx.push_reading_item(TaggedReadingItem::Mcid {
@@ -346,7 +346,7 @@ fn collect_descendant_mcids_by_page_recursive(
 ) {
     for child in &elem.children {
         match child {
-            StructChild::MarkedContentRef { mcid, page } => {
+            StructChild::MarkedContentRef { mcid, page, .. } => {
                 by_page.entry(*page).or_default().push(*mcid);
             }
             StructChild::StructElem(child_elem) => {

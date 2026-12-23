@@ -52,9 +52,7 @@ pub(super) fn handle_text_event(e: &BytesText<'_>, state: &mut BodyParserState) 
     }
 
     if let Some(ref mut run) = state.run_ctx {
-        let text = String::from_utf8_lossy(e.as_ref()).to_string();
-        let normalized: String = text.nfc().collect();
-        run.text.push_str(&normalized);
+        run.text.extend(e.nfc());
     }
 }
 
@@ -72,18 +70,11 @@ pub(super) fn handle_general_ref_event(
         return;
     }
 
-    if let Some(ref mut run) = state.run_ctx {
-        // Try character references first (&#39; &#x27; etc.)
-        if let Ok(Some(ch)) = e.resolve_char_ref() {
-            run.text.push(ch);
-            return;
-        }
-        // Then try predefined named entities (&apos; &amp; &lt; &gt; &quot;).
-        let name = String::from_utf8_lossy(e.as_ref());
-        if let Some(ch) = resolve_predefined_entity(&name) {
-            run.text.push(ch);
-        }
-        // Unknown entities are silently dropped — DOCX should not contain them.
+    // Unknown entities are silently dropped — DOCX should not contain them.
+    if let Some(ref mut run) = state.run_ctx
+        && let Some(ch) = resolve_general_ref(e)
+    {
+        run.text.push(ch);
     }
 }
 

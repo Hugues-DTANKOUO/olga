@@ -14,14 +14,14 @@ pub(in super::super) fn capture_docx_drawing_alt_text(
     let mut title = None;
     let mut descr = None;
     for attr in e.attributes().flatten() {
-        let key = local_name(attr.key.as_ref());
+        let key = local_name(attr.key);
         let value = attr_value(&attr).trim().to_string();
         if value.is_empty() {
             continue;
         }
-        match key.as_slice() {
-            b"descr" => descr = Some(value),
-            b"title" => title = Some(value),
+        match key {
+            "descr" => descr = Some(value),
+            "title" => title = Some(value),
             _ => {}
         }
     }
@@ -44,7 +44,7 @@ pub(in super::super) fn capture_docx_drawing_link(
 ) {
     let mut rel_id = None;
     for attr in e.attributes().flatten() {
-        if local_name(attr.key.as_ref()) == b"id" {
+        if local_name(attr.key) == "id" {
             rel_id = Some(attr_value(&attr));
             break;
         }

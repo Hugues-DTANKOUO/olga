@@ -5,17 +5,17 @@ pub(crate) fn handle_end_event<S: PrimitiveSink>(
     state: &mut BodyParserState,
     ctx: &mut BodyEventContext<'_, S>,
 ) {
-    let name = local_name(e.name().as_ref());
+    let name = local_name(e.name());
 
     if state.in_mc_choice {
-        if name.as_slice() == b"Choice" && is_mc_element(e.name().as_ref()) {
+        if name == "Choice" && is_mc_element(e.name().as_ref()) {
             state.in_mc_choice = false;
         }
         return;
     }
 
-    match name.as_slice() {
-        b"r" if is_w_element(e.name().as_ref()) => {
+    match name {
+        "r" if is_w_element(e.name().as_ref()) => {
             if let Some(run) = state.run_ctx.take()
                 && let Some(ref mut para) = state.para_ctx
                 && !run.text.is_empty()
@@ -25,11 +25,11 @@ pub(crate) fn handle_end_event<S: PrimitiveSink>(
             state.in_rpr = false;
             state.in_t = false;
         }
-        b"rPr" => state.in_rpr = false,
-        b"t" if is_w_element(e.name().as_ref()) => state.in_t = false,
-        b"pPr" => state.in_ppr = false,
-        b"trPr" if is_w_element(e.name().as_ref()) => state.in_trpr = false,
-        b"tcPr" if is_w_element(e.name().as_ref()) => {
+        "rPr" => state.in_rpr = false,
+        "t" if is_w_element(e.name().as_ref()) => state.in_t = false,
+        "pPr" => state.in_ppr = false,
+        "trPr" if is_w_element(e.name().as_ref()) => state.in_trpr = false,
+        "tcPr" if is_w_element(e.name().as_ref()) => {
             finalize_active_table_cell_properties(
                 &mut state.table_stack,
                 ctx.part_ctx,
@@ -41,7 +41,7 @@ pub(crate) fn handle_end_event<S: PrimitiveSink>(
             );
             state.in_tcpr = false;
         }
-        b"p" if is_w_element(e.name().as_ref()) => {
+        "p" if is_w_element(e.name().as_ref()) => {
             if let Some(mut para) = state.para_ctx.take() {
                 finalize_active_table_cell_properties(
                     &mut state.table_stack,
@@ -82,17 +82,17 @@ pub(crate) fn handle_end_event<S: PrimitiveSink>(
                 *ctx.y_position += Y_STEP;
             }
         }
-        b"tr" if is_w_element(e.name().as_ref()) => {
+        "tr" if is_w_element(e.name().as_ref()) => {
             if let Some(table) = state.table_stack.last_mut() {
                 table.finish_row();
             }
         }
-        b"tc" if is_w_element(e.name().as_ref()) => {
+        "tc" if is_w_element(e.name().as_ref()) => {
             if let Some(table) = state.table_stack.last_mut() {
                 table.finish_cell();
             }
         }
-        b"tbl" if is_w_element(e.name().as_ref()) => {
+        "tbl" if is_w_element(e.name().as_ref()) => {
             if let Some(table) = state.table_stack.pop() {
                 if let Some(parent) = state.table_stack.last_mut() {
                     table.append_into_parent(parent);
@@ -101,28 +101,28 @@ pub(crate) fn handle_end_event<S: PrimitiveSink>(
                 }
             }
         }
-        b"hyperlink" if is_w_element(e.name().as_ref()) => {
+        "hyperlink" if is_w_element(e.name().as_ref()) => {
             state.hyperlink_url = None;
         }
-        b"del" if is_w_element(e.name().as_ref()) => {
+        "del" if is_w_element(e.name().as_ref()) => {
             state.in_del = false;
         }
-        b"drawing" if is_w_element(e.name().as_ref()) => {
+        "drawing" if is_w_element(e.name().as_ref()) => {
             state.drawing_depth = state.drawing_depth.saturating_sub(1);
             if state.drawing_depth == 0 {
                 state.current_drawing = None;
             }
         }
-        b"sdtContent" if is_w_element(e.name().as_ref()) => {
+        "sdtContent" if is_w_element(e.name().as_ref()) => {
             state.sdt_depth = state.sdt_depth.saturating_sub(1);
             if state.sdt_depth == 0 {
                 state.in_sdt_content = false;
             }
         }
-        b"txbxContent" => {
+        "txbxContent" => {
             state.textbox_depth = state.textbox_depth.saturating_sub(1);
         }
-        b"footnote" | b"endnote" | b"comment"
+        "footnote" | "endnote" | "comment"
             if matches!(
                 ctx.part_ctx,
                 PartContext::Footnotes | PartContext::Endnotes | PartContext::Comments

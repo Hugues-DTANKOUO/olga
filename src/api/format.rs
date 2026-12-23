@@ -91,7 +91,9 @@ fn detect_ooxml_flavor(data: &[u8]) -> IdpResult<Format> {
         let Ok(file) = archive.by_index_raw(i) else {
             continue;
         };
-        let name = file.name();
+        let Ok(name) = file.name() else {
+            continue;
+        };
         if name.starts_with("word/") {
             has_word = true;
             break;

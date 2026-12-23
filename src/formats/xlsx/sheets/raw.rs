@@ -2,14 +2,16 @@ use quick_xml::events::{BytesStart, Event};
 use quick_xml::reader::Reader as XmlReader;
 
 use crate::error::{IdpError, IdpResult, Warning, WarningKind};
-use crate::formats::xml_utils::{attr_value, local_name, resolve_predefined_entity};
+use crate::formats::package::decode_xml;
+use crate::formats::xml_utils::{attr_value, local_name, resolve_general_ref};
 
 use super::super::number_format::{
     CellNumberFormat, FormatOptions, format_value, push_format_warnings_into,
 };
+use super::super::rich_text::RichText;
 use super::super::types::SheetNativeMetadata;
 use super::super::workbook_support::WorkbookStyleProfile;
-use super::metadata::parse_cell_ref;
+use super::metadata::{MAX_ROWS, parse_cell_ref};
 use super::{RawSheetDecodeContext, SheetValueMode};
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -23,7 +25,8 @@ pub(super) fn scan_raw_sheet_profile(
     xml: &[u8],
     metadata: &SheetNativeMetadata,
 ) -> IdpResult<RawSheetProfile> {
-    let mut reader = XmlReader::from_reader(xml);
+    let xml = decode_xml(xml);
+    let mut reader = XmlReader::from_str(&xml);
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
     let mut profile = RawSheetProfile::default();
@@ -39,7 +42,7 @@ pub(super) fn scan_raw_sheet_profile(
 
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) if local_name(e.name().as_ref()) == b"row" => {
+            Ok(Event::Start(ref e)) if local_name(e.name()) == "row" => {
                 current_row = row_index_from_attrs(e, current_row);
                 current_col = 0;
                 profile.total_rows = profile.total_rows.max(current_row.saturating_add(1));
@@ -48,11 +51,11 @@ pub(super) fn scan_raw_sheet_profile(
                     has_following_row = true;
                 }
             }
-            Ok(Event::End(ref e)) if local_name(e.name().as_ref()) == b"row" => {
+            Ok(Event::End(ref e)) if local_name(e.name()) == "row" => {
                 current_row = current_row.saturating_add(1);
                 current_col = 0;
             }
-            Ok(Event::Start(ref e)) if local_name(e.name().as_ref()) == b"c" => {
+            Ok(Event::Start(ref e)) if local_name(e.name()) == "c" => {
                 let (row_idx, col_idx) = cell_ref_from_attrs(e, current_row, current_col)?;
                 current_row = row_idx;
                 current_col = col_idx;
@@ -69,19 +72,15 @@ pub(super) fn scan_raw_sheet_profile(
                 skip_cell_to_end(&mut reader)?;
                 current_col = current_col.saturating_add(1);
             }
-            Ok(Event::Empty(ref e)) if local_name(e.name().as_ref()) == b"c" => {
+            Ok(Event::Empty(ref e)) if local_name(e.name()) == "c" => {
                 let (row_idx, col_idx) = cell_ref_from_attrs(e, current_row, current_col)?;
                 current_row = row_idx;
                 current_col = col_idx.saturating_add(1);
                 profile.total_rows = profile.total_rows.max(row_idx.saturating_add(1));
+                // A self-closing cell holds no value, so it says nothing about
+                // row 0 being a header. Excel writes one for every cell a
+                // merge covers and for every cell that is only formatted.
                 profile.total_cols = profile.total_cols.max(col_idx.saturating_add(1));
-
-                if row_idx == 0 {
-                    match cell_type_from_attrs(e).as_deref() {
-                        Some("s" | "str" | "inlineStr") => first_row_any_string = true,
-                        Some(_) | None => first_row_all_strings_or_empty = false,
-                    }
-                }
             }
             Ok(Event::Eof) => break,
             Err(e) => {
@@ -138,16 +137,15 @@ pub(super) fn determine_sheet_value_mode(
     xml: &[u8],
     style_profile: &WorkbookStyleProfile,
 ) -> (SheetValueMode, bool) {
-    let mut reader = XmlReader::from_reader(xml);
+    let xml = decode_xml(xml);
+    let mut reader = XmlReader::from_str(&xml);
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
     let mut uses_shared_strings = false;
 
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e))
-                if local_name(e.name().as_ref()) == b"c" =>
-            {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) if local_name(e.name()) == "c" => {
                 let cell_type = cell_type_from_attrs(e);
                 let style_idx = cell_style_from_attrs(e);
                 if matches!(cell_type.as_deref(), Some("s")) {
@@ -172,9 +170,10 @@ pub(super) fn row_index_from_attrs(start: &BytesStart<'_>, fallback_row: u32) ->
     start
         .attributes()
         .flatten()
-        .find(|attr| local_name(attr.key.as_ref()) == b"r")
+        .find(|attr| local_name(attr.key) == "r")
         .and_then(|attr| attr_value(&attr).parse::<u32>().ok())
-        .and_then(|row| row.checked_sub(1))
+        .filter(|row| (1..=MAX_ROWS).contains(row))
+        .map(|row| row - 1)
         .unwrap_or(fallback_row)
 }
 
@@ -186,7 +185,7 @@ pub(super) fn cell_ref_from_attrs(
     start
         .attributes()
         .flatten()
-        .find(|attr| local_name(attr.key.as_ref()) == b"r")
+        .find(|attr| local_name(attr.key) == "r")
         .map(|attr| {
             parse_cell_ref(&attr_value(&attr)).ok_or_else(|| IdpError::Decode {
                 context: "xlsx raw cell reference".to_string(),
@@ -207,58 +206,44 @@ pub(super) fn read_raw_cell_content(
     let style_idx = cell_style_from_attrs(start);
     let mut buf = Vec::new();
     let mut value_text = String::new();
-    let mut inline_text = String::new();
+    let mut inline_text = RichText::default();
     let mut capture_value = false;
     let mut has_formula = false;
     let mut saw_value_element = false;
     let mut saw_inline_string = false;
-    let mut inline_depth = 0usize;
 
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) if local_name(e.name().as_ref()) == b"f" => {
+            Ok(Event::Start(ref e)) if local_name(e.name()) == "f" => {
                 has_formula = true;
             }
-            Ok(Event::Start(ref e)) if local_name(e.name().as_ref()) == b"v" => {
+            Ok(Event::Start(ref e)) if local_name(e.name()) == "v" => {
                 capture_value = true;
                 saw_value_element = true;
             }
-            Ok(Event::End(ref e)) if local_name(e.name().as_ref()) == b"v" => {
+            Ok(Event::End(ref e)) if local_name(e.name()) == "v" => {
                 capture_value = false;
             }
-            Ok(Event::Start(ref e)) if local_name(e.name().as_ref()) == b"is" => {
-                inline_depth += 1;
+            Ok(Event::Start(ref e)) if local_name(e.name()) == "is" => {
                 saw_inline_string = true;
             }
-            Ok(Event::End(ref e)) if local_name(e.name().as_ref()) == b"is" => {
-                inline_depth = inline_depth.saturating_sub(1);
-            }
             Ok(Event::Text(ref e)) => {
-                let text = String::from_utf8_lossy(e.as_ref());
                 if capture_value {
-                    value_text.push_str(&text);
-                } else if inline_depth > 0 {
-                    inline_text.push_str(&text);
+                    value_text.push_str(e);
+                } else {
+                    inline_text.text(e);
                 }
             }
             Ok(Event::GeneralRef(ref e)) => {
-                let ch = if let Ok(Some(c)) = e.resolve_char_ref() {
-                    Some(c)
+                if capture_value {
+                    value_text.extend(resolve_general_ref(e));
                 } else {
-                    let name = String::from_utf8_lossy(e.as_ref());
-                    resolve_predefined_entity(&name)
-                };
-                if let Some(c) = ch {
-                    let mut buf_char = [0u8; 4];
-                    let s = c.encode_utf8(&mut buf_char);
-                    if capture_value {
-                        value_text.push_str(s);
-                    } else if inline_depth > 0 {
-                        inline_text.push_str(s);
-                    }
+                    inline_text.reference(e);
                 }
             }
-            Ok(Event::End(ref e)) if local_name(e.name().as_ref()) == b"c" => break,
+            Ok(Event::End(ref e)) if local_name(e.name()) == "c" => break,
+            Ok(Event::Start(ref e)) => inline_text.start(local_name(e.name())),
+            Ok(Event::End(ref e)) => inline_text.end(local_name(e.name())),
             Ok(Event::Eof) => {
                 return Err(IdpError::Decode {
                     context: "xlsx raw sheet cell".to_string(),
@@ -317,7 +302,7 @@ pub(super) fn read_raw_cell_content(
                     String::new()
                 })
         }
-        Some("inlineStr") => inline_text,
+        Some("inlineStr") => inline_text.take(),
         Some("str") | Some("d") => value_text,
         None | Some("n") => {
             // Apply the cell's display format (style-driven) to the raw
@@ -436,19 +421,15 @@ fn cell_type_from_attrs(start: &BytesStart<'_>) -> Option<String> {
     start
         .attributes()
         .flatten()
-        .find(|attr| local_name(attr.key.as_ref()) == b"t")
-        .and_then(|attr| {
-            std::str::from_utf8(attr.value.as_ref())
-                .ok()
-                .map(str::to_owned)
-        })
+        .find(|attr| local_name(attr.key) == "t")
+        .map(|attr| attr_value(&attr))
 }
 
 fn cell_style_from_attrs(start: &BytesStart<'_>) -> Option<u32> {
     start
         .attributes()
         .flatten()
-        .find(|attr| local_name(attr.key.as_ref()) == b"s")
+        .find(|attr| local_name(attr.key) == "s")
         .and_then(|attr| attr_value(&attr).parse::<u32>().ok())
 }
 
@@ -457,8 +438,8 @@ fn skip_cell_to_end(reader: &mut XmlReader<&[u8]>) -> IdpResult<()> {
     let mut buf = Vec::new();
     while depth > 0 {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) if local_name(e.name().as_ref()) == b"c" => depth += 1,
-            Ok(Event::End(ref e)) if local_name(e.name().as_ref()) == b"c" => depth -= 1,
+            Ok(Event::Start(ref e)) if local_name(e.name()) == "c" => depth += 1,
+            Ok(Event::End(ref e)) if local_name(e.name()) == "c" => depth -= 1,
             Ok(Event::Eof) => {
                 return Err(IdpError::Decode {
                     context: "xlsx raw sheet profile".to_string(),

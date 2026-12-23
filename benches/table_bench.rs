@@ -10,7 +10,9 @@
 //!
 //! Target: all benchmarks under 3 seconds for the multipage case.
 
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use std::hint::black_box;
+
+use criterion::{Criterion, criterion_group, criterion_main};
 use olga::model::{BoundingBox, Point, Primitive, PrimitiveKind};
 use olga::structure::detectors::table::TableDetector;
 use olga::structure::detectors::{DetectionContext, StructureDetector};

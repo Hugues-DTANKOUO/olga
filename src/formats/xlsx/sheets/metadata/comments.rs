@@ -31,11 +31,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::Cursor;
 
-use quick_xml::events::Event;
+use quick_xml::events::{BytesStart, Event};
 use quick_xml::reader::Reader as XmlReader;
 
 use crate::error::{Warning, WarningKind};
-use crate::formats::xml_utils::{attr_value, local_name, resolve_predefined_entity};
+use crate::formats::package::decode_xml;
+use crate::formats::xlsx::rich_text::RichText;
+use crate::formats::xml_utils::{attr_value, local_name, resolve_general_ref};
 
 use super::super::super::types::SheetNativeMetadata;
 use super::cells::parse_cell_ref;
@@ -248,127 +250,69 @@ fn is_threaded_downgrade_stub(text: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 fn parse_legacy_comments(xml: &[u8]) -> Result<Vec<ParsedComment>, quick_xml::Error> {
-    let mut reader = XmlReader::from_reader(xml);
+    let xml = decode_xml(xml);
+    let mut reader = XmlReader::from_str(&xml);
     reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
+    // Comments address this list by position: an unnamed author still counts.
     let mut authors: Vec<String> = Vec::new();
+    let mut author: Option<String> = None;
     let mut comments: Vec<ParsedComment> = Vec::new();
-
-    let mut in_authors = false;
-    let mut in_author = false;
-    let mut author_buf = String::new();
-
     let mut current: Option<PendingLegacy> = None;
-    let mut in_text = false;
-    let mut in_t = false;
-    let mut t_buf = String::new();
 
     loop {
         match reader.read_event_into(&mut buf)? {
-            Event::Start(ref e) | Event::Empty(ref e) => {
-                let name = local_name(e.name().as_ref());
-                match name.as_slice() {
-                    b"authors" => in_authors = true,
-                    b"author" if in_authors => {
-                        in_author = true;
-                        author_buf.clear();
+            Event::Empty(ref e) if local_name(e.name()) == "author" => authors.push(String::new()),
+            Event::Start(ref e) => match local_name(e.name()) {
+                "author" => author = Some(String::new()),
+                "comment" => current = pending_legacy_comment(e),
+                name => {
+                    if let Some(c) = current.as_mut() {
+                        c.text.start(name);
                     }
-                    b"comment" => {
-                        let mut reference = None;
-                        let mut author_id = None;
-                        for attr in e.attributes().flatten() {
-                            match local_name(attr.key.as_ref()).as_slice() {
-                                b"ref" => reference = Some(attr_value(&attr)),
-                                b"authorId" => {
-                                    author_id = attr_value(&attr).parse::<usize>().ok();
-                                }
-                                _ => {}
-                            }
-                        }
-                        if let Some(r) = reference.as_deref()
-                            && let Some((row, col)) = parse_cell_ref(r)
-                        {
-                            current = Some(PendingLegacy {
-                                row,
-                                col,
-                                author_id,
-                                text: String::new(),
+                }
+            },
+            Event::Text(ref e) => {
+                if let Some(name) = author.as_mut() {
+                    name.push_str(e);
+                } else if let Some(c) = current.as_mut() {
+                    c.text.text(e);
+                }
+            }
+            Event::GeneralRef(ref e) => {
+                if let Some(name) = author.as_mut() {
+                    name.extend(resolve_general_ref(e));
+                } else if let Some(c) = current.as_mut() {
+                    c.text.reference(e);
+                }
+            }
+            Event::End(ref e) => match local_name(e.name()) {
+                "author" => {
+                    authors.extend(author.take().map(|name| name.trim().to_string()));
+                }
+                "comment" => {
+                    if let Some(mut c) = current.take() {
+                        let text = c.text.take().trim().to_string();
+                        if !text.is_empty() {
+                            comments.push(ParsedComment {
+                                row: c.row,
+                                col: c.col,
+                                author: c
+                                    .author_id
+                                    .and_then(|idx| authors.get(idx).cloned())
+                                    .filter(|name| !name.is_empty()),
+                                text,
+                                parent_id: None,
                             });
                         }
                     }
-                    b"text" if current.is_some() => in_text = true,
-                    b"t" if in_text => {
-                        in_t = true;
-                        t_buf.clear();
-                    }
-                    _ => {}
                 }
-            }
-            Event::Text(ref e) => {
-                if in_author {
-                    author_buf.push_str(&String::from_utf8_lossy(e.as_ref()));
-                } else if in_t {
-                    t_buf.push_str(&String::from_utf8_lossy(e.as_ref()));
-                }
-            }
-            Event::GeneralRef(ref e) if in_author || in_t => {
-                let ch = if let Ok(Some(c)) = e.resolve_char_ref() {
-                    Some(c)
-                } else {
-                    let name = String::from_utf8_lossy(e.as_ref());
-                    resolve_predefined_entity(&name)
-                };
-                if let Some(c) = ch {
-                    let mut buf_char = [0u8; 4];
-                    let s = c.encode_utf8(&mut buf_char);
-                    if in_author {
-                        author_buf.push_str(s);
-                    } else if in_t {
-                        t_buf.push_str(s);
+                name => {
+                    if let Some(c) = current.as_mut() {
+                        c.text.end(name);
                     }
                 }
-            }
-            Event::End(ref e) => {
-                let name = local_name(e.name().as_ref());
-                match name.as_slice() {
-                    b"authors" => in_authors = false,
-                    b"author" if in_author => {
-                        authors.push(author_buf.trim().to_string());
-                        in_author = false;
-                    }
-                    b"t" if in_t => {
-                        if !t_buf.is_empty()
-                            && let Some(c) = current.as_mut()
-                        {
-                            if !c.text.is_empty() {
-                                c.text.push(' ');
-                            }
-                            c.text.push_str(t_buf.trim_end_matches('\n'));
-                        }
-                        in_t = false;
-                    }
-                    b"text" => in_text = false,
-                    b"comment" => {
-                        if let Some(c) = current.take() {
-                            let author = c
-                                .author_id
-                                .and_then(|idx| authors.get(idx).cloned())
-                                .filter(|s| !s.is_empty());
-                            let text = c.text.trim().to_string();
-                            if !text.is_empty() {
-                                comments.push(ParsedComment {
-                                    row: c.row,
-                                    col: c.col,
-                                    author,
-                                    text,
-                                    parent_id: None,
-                                });
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            },
             Event::Eof => break,
             _ => {}
         }
@@ -378,11 +322,30 @@ fn parse_legacy_comments(xml: &[u8]) -> Result<Vec<ParsedComment>, quick_xml::Er
     Ok(comments)
 }
 
+fn pending_legacy_comment(e: &BytesStart<'_>) -> Option<PendingLegacy> {
+    let mut reference = None;
+    let mut author_id = None;
+    for attr in e.attributes().flatten() {
+        match local_name(attr.key) {
+            "ref" => reference = Some(attr_value(&attr)),
+            "authorId" => author_id = attr_value(&attr).parse::<usize>().ok(),
+            _ => {}
+        }
+    }
+    let (row, col) = parse_cell_ref(reference.as_deref()?)?;
+    Some(PendingLegacy {
+        row,
+        col,
+        author_id,
+        text: RichText::default(),
+    })
+}
+
 struct PendingLegacy {
     row: u32,
     col: u32,
     author_id: Option<usize>,
-    text: String,
+    text: RichText,
 }
 
 // ---------------------------------------------------------------------------
@@ -393,7 +356,8 @@ fn parse_threaded_comments(
     xml: &[u8],
     persons: &HashMap<String, String>,
 ) -> Result<Vec<ParsedComment>, quick_xml::Error> {
-    let mut reader = XmlReader::from_reader(xml);
+    let xml = decode_xml(xml);
+    let mut reader = XmlReader::from_str(&xml);
     reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
     let mut comments: Vec<ParsedComment> = Vec::new();
@@ -405,16 +369,16 @@ fn parse_threaded_comments(
     loop {
         match reader.read_event_into(&mut buf)? {
             Event::Start(ref e) | Event::Empty(ref e)
-                if local_name(e.name().as_ref()) == b"threadedComment" =>
+                if local_name(e.name()) == "threadedComment" =>
             {
                 let mut reference = None;
                 let mut person_id = None;
                 let mut parent_id = None;
                 for attr in e.attributes().flatten() {
-                    match local_name(attr.key.as_ref()).as_slice() {
-                        b"ref" => reference = Some(attr_value(&attr)),
-                        b"personId" => person_id = Some(attr_value(&attr)),
-                        b"parentId" => parent_id = Some(attr_value(&attr)),
+                    match local_name(attr.key) {
+                        "ref" => reference = Some(attr_value(&attr)),
+                        "personId" => person_id = Some(attr_value(&attr)),
+                        "parentId" => parent_id = Some(attr_value(&attr)),
                         _ => {}
                     }
                 }
@@ -430,33 +394,27 @@ fn parse_threaded_comments(
                     });
                 }
             }
-            Event::Start(ref e) if local_name(e.name().as_ref()) == b"text" => {
+            Event::Start(ref e) if local_name(e.name()) == "text" => {
                 in_text = true;
                 text_buf.clear();
             }
             Event::Text(ref e) if in_text => {
-                text_buf.push_str(&String::from_utf8_lossy(e.as_ref()));
+                text_buf.push_str(e);
             }
             Event::GeneralRef(ref e) if in_text => {
-                let ch = if let Ok(Some(c)) = e.resolve_char_ref() {
-                    Some(c)
-                } else {
-                    let name = String::from_utf8_lossy(e.as_ref());
-                    resolve_predefined_entity(&name)
-                };
-                if let Some(c) = ch {
+                if let Some(c) = resolve_general_ref(e) {
                     let mut buf_char = [0u8; 4];
                     let s = c.encode_utf8(&mut buf_char);
                     text_buf.push_str(s);
                 }
             }
-            Event::End(ref e) if local_name(e.name().as_ref()) == b"text" => {
+            Event::End(ref e) if local_name(e.name()) == "text" => {
                 if let Some(c) = current.as_mut() {
                     c.text = text_buf.trim().to_string();
                 }
                 in_text = false;
             }
-            Event::End(ref e) if local_name(e.name().as_ref()) == b"threadedComment" => {
+            Event::End(ref e) if local_name(e.name()) == "threadedComment" => {
                 if let Some(c) = current.take()
                     && !c.text.is_empty()
                 {
@@ -543,21 +501,20 @@ fn load_workbook_persons(
 }
 
 fn parse_person_list(xml: &[u8]) -> Result<Vec<(String, String)>, quick_xml::Error> {
-    let mut reader = XmlReader::from_reader(xml);
+    let xml = decode_xml(xml);
+    let mut reader = XmlReader::from_str(&xml);
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
     let mut out = Vec::new();
     loop {
         match reader.read_event_into(&mut buf)? {
-            Event::Start(ref e) | Event::Empty(ref e)
-                if local_name(e.name().as_ref()) == b"person" =>
-            {
+            Event::Start(ref e) | Event::Empty(ref e) if local_name(e.name()) == "person" => {
                 let mut id = None;
                 let mut display_name = None;
                 for attr in e.attributes().flatten() {
-                    match local_name(attr.key.as_ref()).as_slice() {
-                        b"id" => id = Some(attr_value(&attr)),
-                        b"displayName" => display_name = Some(attr_value(&attr)),
+                    match local_name(attr.key) {
+                        "id" => id = Some(attr_value(&attr)),
+                        "displayName" => display_name = Some(attr_value(&attr)),
                         _ => {}
                     }
                 }
@@ -630,6 +587,37 @@ mod tests {
             c.text,
             "Overrun due to unexpected Phase II trial site in Halifax. See Details sheet row 22."
         );
+    }
+
+    #[test]
+    fn legacy_unnamed_author_keeps_its_index() {
+        let xml = br#"<comments>
+  <authors><author/><author></author><author>Alice</author></authors>
+  <commentList>
+    <comment ref="A1" authorId="0"><text><t>anonymous</t></text></comment>
+    <comment ref="A2" authorId="2"><text><t>signed</t></text></comment>
+  </commentList>
+</comments>"#;
+        let authors: Vec<_> = parse_legacy_comments(xml)
+            .unwrap()
+            .into_iter()
+            .map(|c| c.author)
+            .collect();
+        assert_eq!(authors, [None, Some("Alice".to_string())]);
+    }
+
+    #[test]
+    fn legacy_runs_join_without_inventing_spaces() {
+        let xml = br#"<comments><authors><author>A</author></authors><commentList>
+  <comment ref="A1" authorId="0"><text>
+    <r><rPr><b/></rPr><t>Hugues:</t></r>
+    <r><t xml:space="preserve">
+to vali</t></r>
+    <r><t>date</t></r>
+  </text></comment>
+</commentList></comments>"#;
+        let comments = parse_legacy_comments(xml).unwrap();
+        assert_eq!(comments[0].text, "Hugues:\nto validate");
     }
 
     #[test]

@@ -4,7 +4,11 @@ use super::*;
 fn tagged_context_extracts_figure_alt_text_candidates() {
     let mut figure = StructElem::new(StructType::Figure);
     figure.alt_text = Some("Company logo".to_string());
-    figure.add_child(StructChild::MarkedContentRef { mcid: 44, page: 0 });
+    figure.add_child(StructChild::MarkedContentRef {
+        mcid: 44,
+        page: 0,
+        scope: pdf_oxide::structure::McidScope::Page(0),
+    });
 
     let mut tree = StructTreeRoot::new();
     tree.add_root_element(figure);

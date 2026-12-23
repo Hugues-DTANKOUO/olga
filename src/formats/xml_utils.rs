@@ -3,26 +3,27 @@
 //! These utilities handle namespace-agnostic tag matching, attribute extraction,
 //! and common OOXML patterns. Reusable across DOCX, HTML, and future XML-based decoders.
 
+use quick_xml::name::QName;
+
 use crate::model::{Color, ImageFormat};
 
-/// Extract the local name from a potentially namespaced tag (e.g., `b"w:p"` → `b"p"`).
-/// Returns an owned `Vec<u8>` to avoid lifetime issues with quick-xml temporaries.
-pub fn local_name(full: &[u8]) -> Vec<u8> {
-    full.iter()
-        .position(|&b| b == b':')
-        .map(|i| full[i + 1..].to_vec())
-        .unwrap_or_else(|| full.to_vec())
+/// Extract the local part of a potentially namespaced name (`w:p` → `p`).
+///
+/// Borrows from the event itself, not from the temporary [`QName`], so the
+/// result can be bound and matched on without an allocation per element.
+pub fn local_name(name: QName<'_>) -> &str {
+    name.local_name().into_inner()
 }
 
 /// Check if a tag name is in the `w:` (wordprocessingml) namespace.
 /// Tags without a namespace prefix are also treated as `w:`.
-pub fn is_w_element(full: &[u8]) -> bool {
-    full.starts_with(b"w:") || !full.contains(&b':')
+pub fn is_w_element(full: &str) -> bool {
+    full.starts_with("w:") || !full.contains(':')
 }
 
 /// Check if a tag name is in the `mc:` (markup compatibility) namespace.
-pub fn is_mc_element(full: &[u8]) -> bool {
-    full.starts_with(b"mc:")
+pub fn is_mc_element(full: &str) -> bool {
+    full.starts_with("mc:")
 }
 
 /// Extract attribute value as a String with XML entities decoded.
@@ -41,8 +42,7 @@ pub fn is_mc_element(full: &[u8]) -> bool {
 /// rather than erroring — attribute access is on the hot path and a
 /// malformed attribute is not worth aborting the entire decode for.
 pub fn attr_value(attr: &quick_xml::events::attributes::Attribute) -> String {
-    let raw = String::from_utf8_lossy(&attr.value);
-    unescape_xml_entities(raw.as_ref())
+    unescape_xml_entities(&attr.value)
 }
 
 /// Decode the five XML predefined entities plus numeric character
@@ -89,7 +89,7 @@ fn unescape_xml_entities(input: &str) -> String {
 /// `<w:b w:val="false"/>` or `<w:b w:val="0"/>` means false.
 pub fn bool_attr(e: &quick_xml::events::BytesStart, default: bool) -> bool {
     for attr in e.attributes().flatten() {
-        if local_name(attr.key.as_ref()) == b"val" {
+        if local_name(attr.key) == "val" {
             let v = attr_value(&attr);
             return !matches!(v.as_str(), "false" | "0" | "off" | "no");
         }
@@ -100,7 +100,7 @@ pub fn bool_attr(e: &quick_xml::events::BytesStart, default: bool) -> bool {
 /// Parse hex RGB color string (e.g., "FF0000") → Color.
 pub fn parse_hex_color(hex: &str) -> Option<Color> {
     let hex = hex.trim_start_matches('#');
-    if hex.len() < 6 || hex == "auto" {
+    if hex.len() < 6 || !hex.is_ascii() {
         return None;
     }
     let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -123,6 +123,17 @@ pub fn resolve_predefined_entity(name: &str) -> Option<char> {
         "apos" => Some('\''),
         "quot" => Some('"'),
         _ => None,
+    }
+}
+
+/// Resolve a reference event (`&amp;`, `&#39;`, `&#x27;`) to its character.
+///
+/// quick-xml reports references as their own events instead of inlining them
+/// into the surrounding text. Returns `None` for entities OOXML never defines.
+pub fn resolve_general_ref(e: &quick_xml::events::BytesRef<'_>) -> Option<char> {
+    match e.resolve_char_ref() {
+        Ok(Some(ch)) => Some(ch),
+        _ => resolve_predefined_entity(e),
     }
 }
 

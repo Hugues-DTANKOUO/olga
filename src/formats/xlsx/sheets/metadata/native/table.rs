@@ -2,6 +2,7 @@ use quick_xml::events::Event;
 use quick_xml::reader::Reader as XmlReader;
 
 use crate::error::{Warning, WarningKind};
+use crate::formats::package::decode_xml;
 use crate::formats::xml_utils::{attr_value, local_name};
 
 use super::super::cells::parse_cell_rect_ref;
@@ -13,21 +14,22 @@ pub(super) fn parse_table_xml(
     page: u32,
     warnings: &mut Vec<Warning>,
 ) -> Option<NativeTable> {
-    let mut reader = XmlReader::from_reader(xml);
+    let xml = decode_xml(xml);
+    let mut reader = XmlReader::from_str(&xml);
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Empty(ref e)) | Ok(Event::Start(ref e))
-                if local_name(e.name().as_ref()) == b"table" =>
+                if local_name(e.name()) == "table" =>
             {
                 let mut table_ref = None;
                 let mut header_row_count = 1;
                 for attr in e.attributes().flatten() {
-                    match local_name(attr.key.as_ref()).as_slice() {
-                        b"ref" => table_ref = Some(attr_value(&attr)),
-                        b"headerRowCount" => {
+                    match local_name(attr.key) {
+                        "ref" => table_ref = Some(attr_value(&attr)),
+                        "headerRowCount" => {
                             header_row_count =
                                 attr_value(&attr).parse::<u32>().unwrap_or(header_row_count);
                         }

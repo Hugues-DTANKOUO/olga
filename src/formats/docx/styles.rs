@@ -7,6 +7,7 @@ use quick_xml::events::Event;
 use quick_xml::reader::Reader;
 
 use crate::error::{Warning, WarningKind};
+use crate::formats::package::decode_xml;
 use crate::formats::xml_utils::{attr_value, bool_attr, local_name};
 
 use super::rels::read_zip_entry_opt;
@@ -61,7 +62,8 @@ fn parse_raw_styles(
     package_issue_counts: &mut DocxPackageIssueCounts,
 ) -> HashMap<String, ResolvedStyle> {
     let mut styles = HashMap::new();
-    let mut reader = Reader::from_reader(xml);
+    let xml = decode_xml(xml);
+    let mut reader = Reader::from_str(&xml);
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
 
@@ -73,75 +75,75 @@ fn parse_raw_styles(
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e)) => {
                 let qn = e.name();
-                let name = local_name(qn.as_ref());
-                match name.as_slice() {
-                    b"style" => {
+                let name = local_name(qn);
+                match name {
+                    "style" => {
                         let mut style = ResolvedStyle::default();
                         for attr in e.attributes().flatten() {
-                            if local_name(attr.key.as_ref()).as_slice() == b"styleId" {
+                            if local_name(attr.key) == "styleId" {
                                 style.style_id = attr_value(&attr);
                             }
                         }
                         current_style = Some(style);
                     }
-                    b"rPr" if current_style.is_some() => in_rpr = true,
-                    b"pPr" if current_style.is_some() => in_ppr = true,
+                    "rPr" if current_style.is_some() => in_rpr = true,
+                    "pPr" if current_style.is_some() => in_ppr = true,
                     _ => {}
                 }
             }
             Ok(Event::Empty(ref e)) => {
                 let qn = e.name();
-                let name = local_name(qn.as_ref());
+                let name = local_name(qn);
                 if let Some(ref mut style) = current_style {
-                    match name.as_slice() {
-                        b"name" => {
+                    match name {
+                        "name" => {
                             for attr in e.attributes().flatten() {
-                                if local_name(attr.key.as_ref()) == b"val".as_slice() {
+                                if local_name(attr.key) == "val" {
                                     style.name = attr_value(&attr);
                                 }
                             }
                         }
-                        b"basedOn" => {
+                        "basedOn" => {
                             for attr in e.attributes().flatten() {
-                                if local_name(attr.key.as_ref()) == b"val" {
+                                if local_name(attr.key) == "val" {
                                     style.based_on = Some(attr_value(&attr));
                                 }
                             }
                         }
-                        b"b" if in_rpr => {
+                        "b" if in_rpr => {
                             style.is_bold = Some(bool_attr(e, true));
                         }
-                        b"i" if in_rpr => {
+                        "i" if in_rpr => {
                             style.is_italic = Some(bool_attr(e, true));
                         }
-                        b"sz" if in_rpr => {
+                        "sz" if in_rpr => {
                             for attr in e.attributes().flatten() {
-                                if local_name(attr.key.as_ref()) == b"val"
+                                if local_name(attr.key) == "val"
                                     && let Ok(v) = attr_value(&attr).parse::<u32>()
                                 {
                                     style.font_size_half_pt = Some(v);
                                 }
                             }
                         }
-                        b"rFonts" if in_rpr => {
+                        "rFonts" if in_rpr => {
                             for attr in e.attributes().flatten() {
-                                let k = local_name(attr.key.as_ref());
-                                if k == b"ascii" || k == b"hAnsi" || k == b"cs" {
+                                let k = local_name(attr.key);
+                                if k == "ascii" || k == "hAnsi" || k == "cs" {
                                     style.font_name = Some(attr_value(&attr));
                                     break;
                                 }
                             }
                         }
-                        b"color" if in_rpr => {
+                        "color" if in_rpr => {
                             for attr in e.attributes().flatten() {
-                                if local_name(attr.key.as_ref()) == b"val" {
+                                if local_name(attr.key) == "val" {
                                     style.color = Some(attr_value(&attr));
                                 }
                             }
                         }
-                        b"outlineLvl" if in_ppr => {
+                        "outlineLvl" if in_ppr => {
                             for attr in e.attributes().flatten() {
-                                if local_name(attr.key.as_ref()) == b"val"
+                                if local_name(attr.key) == "val"
                                     && let Ok(v) = attr_value(&attr).parse::<u8>()
                                 {
                                     style.outline_level = Some(v);
@@ -154,17 +156,17 @@ fn parse_raw_styles(
             }
             Ok(Event::End(ref e)) => {
                 let qn = e.name();
-                let name = local_name(qn.as_ref());
-                match name.as_slice() {
-                    b"style" => {
+                let name = local_name(qn);
+                match name {
+                    "style" => {
                         if let Some(style) = current_style.take()
                             && !style.style_id.is_empty()
                         {
                             styles.insert(style.style_id.clone(), style);
                         }
                     }
-                    b"rPr" => in_rpr = false,
-                    b"pPr" => in_ppr = false,
+                    "rPr" => in_rpr = false,
+                    "pPr" => in_ppr = false,
                     _ => {}
                 }
             }

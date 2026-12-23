@@ -12,7 +12,7 @@ use super::super::tables::VerticalMergeRole;
 pub(crate) fn story_id_from_element(e: &BytesStart<'_>) -> Option<String> {
     e.attributes()
         .flatten()
-        .find_map(|attr| (local_name(attr.key.as_ref()) == b"id").then(|| attr_value(&attr)))
+        .find_map(|attr| (local_name(attr.key) == "id").then(|| attr_value(&attr)))
 }
 
 pub(crate) fn push_hint_once(prim: &mut Primitive, hint: SemanticHint) {
@@ -64,13 +64,13 @@ pub(crate) fn start_docx_run_context(
 
 pub(crate) fn apply_docx_table_property(
     table_stack: &mut [ActiveTableState],
-    name: &[u8],
+    name: &str,
     e: &BytesStart<'_>,
 ) {
     match name {
-        b"gridSpan" => {
+        "gridSpan" => {
             for attr in e.attributes().flatten() {
-                if local_name(attr.key.as_ref()) == b"val"
+                if local_name(attr.key) == "val"
                     && let Ok(span) = attr_value(&attr).parse::<u32>()
                     && let Some(table) = table_stack.last_mut()
                 {
@@ -78,7 +78,7 @@ pub(crate) fn apply_docx_table_property(
                 }
             }
         }
-        b"vMerge" => {
+        "vMerge" => {
             if let Some(table) = table_stack.last_mut() {
                 table.set_vertical_merge_role(parse_docx_vmerge_role(e));
             }
@@ -89,20 +89,20 @@ pub(crate) fn apply_docx_table_property(
 
 pub(crate) fn apply_docx_paragraph_property(
     para: &mut ParagraphContext,
-    name: &[u8],
+    name: &str,
     e: &BytesStart<'_>,
 ) {
     match name {
-        b"pStyle" => {
+        "pStyle" => {
             for attr in e.attributes().flatten() {
-                if local_name(attr.key.as_ref()) == b"val" {
+                if local_name(attr.key) == "val" {
                     para.style_id = Some(attr_value(&attr));
                 }
             }
         }
-        b"numId" => {
+        "numId" => {
             for attr in e.attributes().flatten() {
-                if local_name(attr.key.as_ref()) == b"val" {
+                if local_name(attr.key) == "val" {
                     let v = attr_value(&attr);
                     if v != "0" {
                         para.num_id = Some(v);
@@ -110,19 +110,19 @@ pub(crate) fn apply_docx_paragraph_property(
                 }
             }
         }
-        b"ilvl" => {
+        "ilvl" => {
             for attr in e.attributes().flatten() {
-                if local_name(attr.key.as_ref()) == b"val" {
+                if local_name(attr.key) == "val" {
                     para.num_level = attr_value(&attr).parse().ok();
                 }
             }
         }
-        b"bidi" => {
+        "bidi" => {
             para.is_bidi = true;
         }
-        b"jc" => {
+        "jc" => {
             for attr in e.attributes().flatten() {
-                if local_name(attr.key.as_ref()) == b"val" {
+                if local_name(attr.key) == "val" {
                     para.alignment = match attr_value(&attr).as_str() {
                         "center" => ParagraphAlignment::Center,
                         "right" | "end" => ParagraphAlignment::Right,
@@ -136,13 +136,13 @@ pub(crate) fn apply_docx_paragraph_property(
     }
 }
 
-pub(crate) fn apply_docx_run_property(run: &mut RunContext, name: &[u8], e: &BytesStart<'_>) {
+pub(crate) fn apply_docx_run_property(run: &mut RunContext, name: &str, e: &BytesStart<'_>) {
     match name {
-        b"b" => run.is_bold = bool_attr(e, true),
-        b"i" => run.is_italic = bool_attr(e, true),
-        b"sz" => {
+        "b" => run.is_bold = bool_attr(e, true),
+        "i" => run.is_italic = bool_attr(e, true),
+        "sz" => {
             for attr in e.attributes().flatten() {
-                if local_name(attr.key.as_ref()) == b"val"
+                if local_name(attr.key) == "val"
                     && let Ok(v) = attr_value(&attr).parse::<u32>()
                 {
                     let pt = v as f32 / 2.0;
@@ -150,39 +150,39 @@ pub(crate) fn apply_docx_run_property(run: &mut RunContext, name: &[u8], e: &Byt
                 }
             }
         }
-        b"rFonts" => {
+        "rFonts" => {
             for attr in e.attributes().flatten() {
-                let k = local_name(attr.key.as_ref());
-                if k == b"ascii" || k == b"hAnsi" || k == b"cs" {
+                let k = local_name(attr.key);
+                if k == "ascii" || k == "hAnsi" || k == "cs" {
                     run.font_name = attr_value(&attr);
                     break;
                 }
             }
         }
-        b"color" => {
+        "color" => {
             for attr in e.attributes().flatten() {
-                if local_name(attr.key.as_ref()) == b"val" {
+                if local_name(attr.key) == "val" {
                     run.color = parse_hex_color(&attr_value(&attr));
                 }
             }
         }
-        b"rtl" => {
+        "rtl" => {
             run.text_direction = TextDirection::RightToLeft;
         }
-        b"lang" => {
+        "lang" => {
             let mut picked: Option<String> = None;
             for attr in e.attributes().flatten() {
-                let aname = local_name(attr.key.as_ref());
+                let aname = local_name(attr.key);
                 let val = attr_value(&attr);
-                match aname.as_slice() {
-                    b"val" => {
+                match aname {
+                    "val" => {
                         picked = Some(val);
                         break;
                     }
-                    b"bidi" if picked.is_none() => {
+                    "bidi" if picked.is_none() => {
                         picked = Some(val);
                     }
-                    b"eastAsia" if picked.is_none() => {
+                    "eastAsia" if picked.is_none() => {
                         picked = Some(val);
                     }
                     _ => {}
@@ -198,7 +198,7 @@ pub(crate) fn apply_docx_run_property(run: &mut RunContext, name: &[u8], e: &Byt
 
 pub(crate) fn parse_docx_vmerge_role(e: &BytesStart<'_>) -> VerticalMergeRole {
     for attr in e.attributes().flatten() {
-        if local_name(attr.key.as_ref()) == b"val" {
+        if local_name(attr.key) == "val" {
             return match attr_value(&attr).as_str() {
                 "restart" => VerticalMergeRole::Restart,
                 "continue" => VerticalMergeRole::Continue,

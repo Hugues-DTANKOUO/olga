@@ -24,6 +24,7 @@
 //! rather than fabricating a result.
 
 mod number_format;
+mod rich_text;
 mod sheets;
 mod types;
 mod workbook_support;

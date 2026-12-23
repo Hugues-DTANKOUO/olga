@@ -7,6 +7,7 @@ use quick_xml::reader::Reader as XmlReader;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::error::{IdpError, Warning, WarningKind};
+use crate::formats::package::decode_xml;
 use crate::formats::xml_utils::local_name;
 use crate::model::*;
 use crate::pipeline::PrimitiveSink;
@@ -23,30 +24,19 @@ fn detect_header_row_heuristic(range: &Range<Data>, ctx: &SheetContext) -> Optio
         return None;
     }
 
-    let cols: Vec<u32> = (0..ctx.total_cols).collect();
-    if cols.is_empty() {
+    if ctx.total_rows < 2 || range.start().is_none_or(|(row, _)| row > 0) {
         return None;
     }
 
-    let first_row = 0u32;
-    if ctx.total_rows < 2 {
-        return None;
+    let mut any_string = false;
+    for cell in range.rows().next()? {
+        match cell {
+            Data::String(_) => any_string = true,
+            Data::Empty => {}
+            _ => return None,
+        }
     }
-
-    let all_strings_or_empty = cols.iter().all(|col| {
-        matches!(
-            range.get((first_row as usize, *col as usize)),
-            Some(Data::String(_)) | Some(Data::Empty) | None
-        )
-    });
-    let any_string = cols.iter().any(|col| {
-        matches!(
-            range.get((first_row as usize, *col as usize)),
-            Some(Data::String(_))
-        )
-    });
-
-    (all_strings_or_empty && any_string).then_some(first_row)
+    any_string.then_some(0)
 }
 
 pub(super) fn process_sheet_with_workbook(
@@ -69,16 +59,17 @@ pub(super) fn process_sheet_with_workbook(
         }
     };
 
-    // calamine's `Range` is the data-cells bounding box — it does not
-    // expand to annotation-only cells. An Excel author can attach a
-    // comment to a completely blank cell anywhere on the sheet; if we
-    // size the grid from `range.get_size()` alone and that comment falls
-    // outside the data box, the comment is silently dropped. Union the
-    // data bounds with the bounds required to cover every commented cell.
-    let (data_row_count, data_col_count) = range.get_size();
+    // calamine's `Range` is the bounding box of the data: it starts at the
+    // first used cell, not at A1, and it does not reach annotation-only
+    // cells. Merges, links and comments are keyed by absolute position, so
+    // every cell is shifted back by the origin of the range, and the grid is
+    // sized to cover the data and every commented cell.
+    let (first_row, first_col) = range.start().unwrap_or_default();
+    let (data_row_bound, data_col_bound) =
+        range.end().map_or((0, 0), |(row, col)| (row + 1, col + 1));
     let (comment_row_bound, comment_col_bound) = comment_bounds(&sheet.native_metadata);
-    let row_count = (data_row_count as u32).max(comment_row_bound);
-    let col_count = (data_col_count as u32).max(comment_col_bound);
+    let row_count = data_row_bound.max(comment_row_bound);
+    let col_count = data_col_bound.max(comment_col_bound);
 
     // After unioning data and comment bounds, a 0-by-0 grid means the
     // sheet has neither data cells nor commented cells — there is nothing
@@ -94,22 +85,27 @@ pub(super) fn process_sheet_with_workbook(
 
     emit_sheet_title(page, &sheet.name, primitives, source_order);
 
-    for row_idx in 0..ctx.total_rows {
-        for col_idx in 0..ctx.total_cols {
-            if ctx.is_merged_non_origin(row_idx, col_idx) {
-                continue;
-            }
-
-            let content = cell_to_string(range.get((row_idx as usize, col_idx as usize)));
-            emit_sheet_cell(
-                &ctx,
-                row_idx,
-                col_idx,
-                &content,
-                heuristic_header_row,
-                primitives,
-                source_order,
-            );
+    let mut emit = |row: u32, col: u32, content: &str| {
+        emit_sheet_cell(
+            &ctx,
+            row,
+            col,
+            content,
+            heuristic_header_row,
+            primitives,
+            source_order,
+        );
+    };
+    for (row, col, value) in range.used_cells() {
+        let (row, col) = (first_row + row as u32, first_col + col as u32);
+        emit(row, col, &cell_to_string(Some(value)));
+    }
+    for &(row, col) in ctx.comments.keys() {
+        if range
+            .get_value((row, col))
+            .is_none_or(|v| *v == Data::Empty)
+        {
+            emit(row, col, "");
         }
     }
 }
@@ -148,34 +144,39 @@ pub(super) fn process_sheet_raw(
     );
     emit_sheet_title(raw_ctx.page, &sheet.name, primitives, raw_ctx.source_order);
 
-    let mut reader = XmlReader::from_reader(sheet_xml.as_slice());
+    let xml = decode_xml(&sheet_xml);
+    let mut reader = XmlReader::from_str(&xml);
     reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
     let mut current_row = 0u32;
     let mut current_col = 0u32;
-    // Track every (row, col) the streaming pass emits or intentionally
-    // skips. After EOF, any commented cell not in this set is a comment
-    // attached to a cell the XML never materialised as a `<c>` element —
-    // and that annotation still needs to surface. This is the union-
-    // iteration contract documented in `scan_raw_sheet_profile` /
-    // `comment_bounds`.
-    let mut visited: HashSet<(u32, u32)> = HashSet::new();
+    // Track the commented cells the streaming pass has seen. After EOF, any
+    // other commented cell is a comment attached to a cell the XML never
+    // materialised as a `<c>` element — and that annotation still needs to
+    // surface. This is the union-iteration contract documented in
+    // `scan_raw_sheet_profile` / `comment_bounds`.
+    let mut visited_comments: HashSet<(u32, u32)> = HashSet::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) if local_name(e.name().as_ref()) == b"row" => {
+            Ok(Event::Start(ref e)) if local_name(e.name()) == "row" => {
                 current_row = row_index_from_attrs(e, current_row);
                 current_col = 0;
             }
-            Ok(Event::End(ref e)) if local_name(e.name().as_ref()) == b"row" => {
+            Ok(Event::End(ref e)) if local_name(e.name()) == "row" => {
                 current_row = current_row.saturating_add(1);
                 current_col = 0;
             }
-            Ok(Event::Start(ref e)) if local_name(e.name().as_ref()) == b"c" => {
+            Ok(Event::Start(ref e)) if local_name(e.name()) == "c" => {
                 let cell_ref = cell_ref_from_attrs(e, current_row, current_col)?;
                 current_row = cell_ref.0;
                 current_col = cell_ref.1;
-                visited.insert((current_row, current_col));
+                if sheet_ctx
+                    .comment_for_cell(current_row, current_col)
+                    .is_some()
+                {
+                    visited_comments.insert((current_row, current_col));
+                }
                 let content = read_raw_cell_content(&mut reader, e, raw_ctx, &sheet.name)?;
                 emit_sheet_cell(
                     &sheet_ctx,
@@ -188,12 +189,11 @@ pub(super) fn process_sheet_raw(
                 );
                 current_col = current_col.saturating_add(1);
             }
-            Ok(Event::Empty(ref e)) if local_name(e.name().as_ref()) == b"c" => {
+            Ok(Event::Empty(ref e)) if local_name(e.name()) == "c" => {
                 let cell_ref = cell_ref_from_attrs(e, current_row, current_col)?;
                 current_row = cell_ref.0;
                 let col_idx = cell_ref.1;
                 current_col = col_idx.saturating_add(1);
-                visited.insert((current_row, col_idx));
                 // A self-closing `<c/>` carries no inline value, but the
                 // cell can still have a comment attached (Excel happily
                 // emits `<c r="B2" s="3"/>` for a style-only cell, and
@@ -202,6 +202,7 @@ pub(super) fn process_sheet_raw(
                 // authored content surfaces without regressing the
                 // current no-comment path.
                 if sheet_ctx.comment_for_cell(current_row, col_idx).is_some() {
+                    visited_comments.insert((current_row, col_idx));
                     emit_sheet_cell(
                         &sheet_ctx,
                         current_row,
@@ -229,7 +230,7 @@ pub(super) fn process_sheet_raw(
     // in the streaming XML at all. `BTreeMap` key order gives us stable
     // (row-major) output, matching the layout the data-cell pass emits.
     for &(row, col) in sheet.native_metadata.comments.keys() {
-        if visited.contains(&(row, col)) {
+        if visited_comments.contains(&(row, col)) {
             continue;
         }
         emit_sheet_cell(
@@ -267,14 +268,12 @@ fn emit_sheet_cell(
     };
     let content = content.as_str();
 
-    let (raw_rowspan, raw_colspan) = ctx.merge_span(row_idx, col_idx);
-    let rowspan = ctx.visible_row_span(row_idx, raw_rowspan);
-    let colspan = ctx.visible_col_span(col_idx, raw_colspan);
+    let (rowspan, colspan) = ctx.merge_span(row_idx, col_idx);
 
-    let x = ctx.visible_col_position(col_idx) as f32 / ctx.visible_cols as f32;
-    let y = ctx.visible_row_position(row_idx) as f32 / ctx.visible_rows as f32;
-    let w = colspan as f32 / ctx.visible_cols as f32;
-    let h = rowspan as f32 / ctx.visible_rows as f32;
+    let x = col_idx as f32 / ctx.total_cols as f32;
+    let y = row_idx as f32 / ctx.total_rows as f32;
+    let w = colspan as f32 / ctx.total_cols as f32;
+    let h = rowspan as f32 / ctx.total_rows as f32;
 
     let mut hints = Vec::new();
     if let Some(table) = ctx.native_table_for_cell(row_idx, col_idx) {

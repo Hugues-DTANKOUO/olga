@@ -1,3 +1,5 @@
+use quick_xml::name::QName;
+
 use super::styles::resolve_style;
 use super::types::{RelType, ResolvedStyle};
 use crate::formats::xml_utils::*;
@@ -6,14 +8,14 @@ use std::collections::HashMap;
 
 #[test]
 fn local_name_with_prefix() {
-    assert_eq!(local_name(b"w:p"), b"p");
-    assert_eq!(local_name(b"w:tbl"), b"tbl");
-    assert_eq!(local_name(b"a:blip"), b"blip");
+    assert_eq!(local_name(QName("w:p")), "p");
+    assert_eq!(local_name(QName("w:tbl")), "tbl");
+    assert_eq!(local_name(QName("a:blip")), "blip");
 }
 
 #[test]
 fn local_name_without_prefix() {
-    assert_eq!(local_name(b"Relationship"), b"Relationship");
+    assert_eq!(local_name(QName("Relationship")), "Relationship");
 }
 
 #[test]
@@ -128,9 +130,9 @@ fn style_resolution_with_inheritance() {
 
 #[test]
 fn is_w_element_checks() {
-    assert!(is_w_element(b"w:p"));
-    assert!(is_w_element(b"p"));
-    assert!(!is_w_element(b"a:blip"));
+    assert!(is_w_element("w:p"));
+    assert!(is_w_element("p"));
+    assert!(!is_w_element("a:blip"));
 }
 
 #[test]

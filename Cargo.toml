@@ -58,23 +58,23 @@ unicode-normalization = "0.1"
 log = "0.4"
 thiserror = "2"
 # Structure engine layout (rstar R-tree) — used by all formats.
-rstar = "0.12"
+rstar = "0.14"
 # CLI binary — small footprint, always on (CLI dispatch handles
 # disabled-feature cases at runtime).
 clap = { version = "4", features = ["derive"] }
 
 # ─── Format-specific deps (optional via [features] above) ───────
-calamine = { version = "0.34", features = ["dates"], optional = true }
-pdf_oxide = { version = "0.3.36", optional = true }
+calamine = { version = "0.40", features = ["dates"], optional = true }
+pdf_oxide = { version = "0.3.78", optional = true }
 ego-tree = { version = "0.11", optional = true }
-scraper = { version = "0.26", optional = true }
-quick-xml = { version = "0.39", optional = true }
-zip = { version = "8", default-features = false, features = ["deflate"], optional = true }
+scraper = { version = "0.29", optional = true }
+quick-xml = { version = "0.43", optional = true }
+zip = { version = "9.10", default-features = false, features = ["deflate"], optional = true }
 
 [dev-dependencies]
 proptest = "1"
 env_logger = "0.11"
-criterion = { version = "0.5", features = ["html_reports"] }
+criterion = { version = "0.8", features = ["html_reports"] }
 assert_cmd = "2"
 predicates = "3"
 

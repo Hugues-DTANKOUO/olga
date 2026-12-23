@@ -19,12 +19,12 @@ use super::super::{PartContext, Relationship};
 use super::context::story_id_from_element;
 
 pub(crate) fn handle_docx_mc_choice_start(
-    name: &[u8],
-    qname: &[u8],
+    name: &str,
+    qname: &str,
     in_mc_choice: &mut bool,
     skip_depth: &mut u32,
 ) -> bool {
-    if name == b"Choice" && is_mc_element(qname) {
+    if name == "Choice" && is_mc_element(qname) {
         *in_mc_choice = true;
         *skip_depth = 1;
         return true;
@@ -117,8 +117,8 @@ pub(crate) fn handle_docx_hyperlink_start(
     scoped_issue_summaries: &mut BTreeMap<String, ScopedIssueSummary>,
 ) {
     for attr in e.attributes().flatten() {
-        let k = local_name(attr.key.as_ref());
-        if k == b"id" {
+        let k = local_name(attr.key);
+        if k == "id" {
             let rid = attr_value(&attr);
             if let Some(rel) = rels.get(&rid) {
                 if rel.is_external {
@@ -167,8 +167,8 @@ pub(crate) fn handle_docx_hyperlink_start(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_docx_tracked_change_start(
-    name: &[u8],
-    qname: &[u8],
+    name: &str,
+    qname: &str,
     table_stack: &[ActiveTableState],
     part_ctx: PartContext,
     current_story_id: Option<&str>,
@@ -182,12 +182,12 @@ pub(crate) fn handle_docx_tracked_change_start(
     }
 
     let Some((message, issue_kind, set_in_del)) = (match name {
-        b"del" => Some((
+        "del" => Some((
             "skipped a deletion (tracked change)",
             ScopedIssueKind::TrackedDeletionSkipped,
             true,
         )),
-        b"ins" => Some((
+        "ins" => Some((
             "accepted an insertion (tracked change)",
             ScopedIssueKind::TrackedInsertionAccepted,
             false,
@@ -258,17 +258,17 @@ pub(crate) fn handle_docx_drawing_hyperlink(
 }
 
 pub(crate) fn handle_page_break(
-    name: &[u8],
+    name: &str,
     e: &BytesStart<'_>,
     current_page: &mut u32,
     y_position: &mut f32,
 ) {
-    if name != b"br" || !is_w_element(e.name().as_ref()) {
+    if name != "br" || !is_w_element(e.name().as_ref()) {
         return;
     }
 
     for attr in e.attributes().flatten() {
-        if local_name(attr.key.as_ref()) == b"type" && attr_value(&attr) == "page" {
+        if local_name(attr.key) == "type" && attr_value(&attr) == "page" {
             *current_page += 1;
             *y_position = 0.0;
         }
@@ -278,7 +278,7 @@ pub(crate) fn handle_page_break(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_docx_reference(
     para: &mut super::super::ParagraphContext,
-    name: &[u8],
+    name: &str,
     e: &BytesStart<'_>,
     table_stack: &[ActiveTableState],
     part_ctx: PartContext,
@@ -288,7 +288,7 @@ pub(crate) fn handle_docx_reference(
     scoped_issue_summaries: &mut BTreeMap<String, ScopedIssueSummary>,
 ) {
     match name {
-        b"footnoteReference" | b"endnoteReference" if is_w_element(e.name().as_ref()) => {
+        "footnoteReference" | "endnoteReference" if is_w_element(e.name().as_ref()) => {
             if let Some(id) = story_id_from_element(e) {
                 para.footnote_refs.push(id);
             } else {
@@ -311,7 +311,7 @@ pub(crate) fn handle_docx_reference(
                 );
             }
         }
-        b"commentReference" if is_w_element(e.name().as_ref()) => {
+        "commentReference" if is_w_element(e.name().as_ref()) => {
             if let Some(id) = story_id_from_element(e) {
                 para.comment_refs.push(id);
             } else {
