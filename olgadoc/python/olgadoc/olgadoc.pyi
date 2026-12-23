@@ -52,7 +52,7 @@ class Processability:
     carries native, extractable text, and how cleanly Olga can process
     it. It distinguishes *blockers* (issues that stop processing outright
     — most commonly ``EmptyContent`` on scanned PDFs that need OCR
-    upstream, plus ``Encrypted`` and ``DecodeFailed``) from
+    upstream, plus ``DecodeFailed``) from
     *degradations* (issues that still allow processing but reduce
     fidelity).
 
@@ -223,17 +223,18 @@ class Page:
         """
 
     def tables(self) -> list[Table]:
-        """Reconstructed tables whose first page is this one.
+        """Reconstructed tables that cover this page, each one whole.
 
-        Cross-page tables are anchored on their first page — inspect the
-        ``is_cross_page`` key to detect them.
+        A cross-page table is listed on every page it covers — inspect the
+        ``is_cross_page`` key to detect them. :meth:`Document.tables` lists
+        each table once.
 
         Returns:
             A list of :class:`Table` dicts.
         """
 
     def table_count(self) -> int:
-        """Number of tables anchored on this page.
+        """Number of tables that cover this page.
 
         Returns:
             Same as ``len(page.tables())``, without materialising the list.
@@ -333,7 +334,8 @@ class Document:
         """Shortcut for ``doc.processability().is_processable``.
 
         Returns:
-            ``True`` unless the document is encrypted or otherwise blocked.
+            ``True`` unless the document is blocked, as a scan without
+            native text is.
         """
 
     @property
@@ -496,6 +498,7 @@ class Document:
         Returns:
             A :class:`DocumentJson` payload carrying document metadata,
             per-page geometry, structural elements and any warnings.
+            Page numbers in it start at 0, unlike :attr:`Page.number`.
 
         Raises:
             OlgaError: If serialisation fails.

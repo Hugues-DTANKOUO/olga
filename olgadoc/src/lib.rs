@@ -163,9 +163,6 @@ fn health_issue_dict<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     match issue {
-        api::HealthIssue::Encrypted => {
-            d.set_item("kind", "Encrypted")?;
-        }
         api::HealthIssue::EmptyContent => {
             d.set_item("kind", "EmptyContent")?;
         }
@@ -265,7 +262,7 @@ fn json_value_to_py(py: Python<'_>, value: &serde_json::Value) -> PyResult<Py<Py
 /// native, extractable text, and how cleanly Olga can process it. It
 /// distinguishes *blockers* (issues that stop processing outright — most
 /// commonly ``EmptyContent`` on scanned PDFs that need OCR upstream, plus
-/// ``Encrypted`` and ``DecodeFailed``) from *degradations* (issues that
+/// ``DecodeFailed``) from *degradations* (issues that
 /// still allow processing but reduce fidelity, like heuristic page
 /// boundaries or partial style resolution).
 ///
@@ -507,10 +504,11 @@ impl PyPage {
         self.inner.link_count()
     }
 
-    /// Reconstructed tables whose first page is this one.
+    /// Reconstructed tables that cover this page, each one whole.
     ///
-    /// Cross-page tables are anchored on their first page — check the
-    /// ``is_cross_page`` key to detect them.
+    /// A cross-page table is listed on every page it covers — check the
+    /// ``is_cross_page`` key to detect them. :meth:`Document.tables` lists
+    /// each table once.
     ///
     /// Returns:
     ///     A list of dicts carrying ``rows``, ``cols``, ``first_page``,
@@ -523,7 +521,7 @@ impl PyPage {
         Ok(list)
     }
 
-    /// Number of tables anchored on this page.
+    /// Number of tables that cover this page.
     ///
     /// Returns:
     ///     Same as ``len(page.tables())``, without materialising the list.
@@ -658,7 +656,8 @@ impl PyDocument {
     /// Shortcut for ``doc.processability().is_processable``.
     ///
     /// Returns:
-    ///     ``True`` unless the document is encrypted or otherwise blocked.
+    ///     ``True`` unless the document is blocked, as a scan without
+    ///     native text is.
     #[getter]
     fn is_processable(&self) -> bool {
         self.inner.is_processable()
