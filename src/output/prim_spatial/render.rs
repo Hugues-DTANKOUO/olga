@@ -1,134 +1,157 @@
-use super::blocks::Block;
-use super::tables::{render_table_ascii, render_table_gfm};
+use std::collections::HashMap;
+
+use super::blocks::{Block, BlockStory, ListItem};
+use super::tables::render_table;
 
 pub(super) fn render_blocks(blocks: &[Block], out: &mut String, markdown: bool) {
+    let mut numbering = ListNumbering::default();
     let mut i = 0;
     while i < blocks.len() {
-        let block = &blocks[i];
-
-        // Detect table regions: contiguous run of blocks with table_cell set
-        // that all belong to the same story.
-        //
-        // A table inside a page footer is a *different* table from a body
-        // table above it, even though both carry `TableHeader { col }`
-        // hints that map to row 0. Without the story break, the body table
-        // and the footer table merge into one grid and the smaller footer
-        // overwrites the larger body's first columns (memo.docx: footer's
-        // "Confidential" / "Page 1 of 1" overwriting the approval matrix's
-        // "Expense category" / "Up to $500"). See `BlockStory` in
-        // `blocks.rs` for the industry rationale.
-        if block.table_cell.is_some() {
-            let table_start = i;
-            let table_story = block.story;
-            while i < blocks.len()
-                && blocks[i].table_cell.is_some()
-                && blocks[i].story == table_story
-            {
-                i += 1;
+        if blocks[i].cell.is_some() {
+            let run = blocks[i..].iter().take_while(|b| b.cell.is_some()).count();
+            for table in split_tables(&blocks[i..i + run]) {
+                ensure_blank_line(out);
+                render_table(&table, out, markdown);
             }
-            let table_blocks = &blocks[table_start..i];
-            ensure_blank_line(out);
-            if markdown {
-                render_table_gfm(table_blocks, out);
-            } else {
-                render_table_ascii(table_blocks, out);
-            }
+            numbering = ListNumbering::default();
+            i += run;
             continue;
         }
 
-        // Non-table block.
-        if markdown {
-            render_block_markdown(block, out);
-        } else {
-            render_block_text(block, out);
+        let block = &blocks[i];
+        if block.list_item.is_none() {
+            numbering.interrupt();
         }
+        render_block(block, &mut numbering, out, markdown);
         i += 1;
     }
 }
 
-/// Render a single block as plain text.
-fn render_block_text(block: &Block, out: &mut String) {
+/// Split a run of cells into the tables they belong to, in order of
+/// appearance.
+///
+/// Cells of a nested table arrive in the middle of its parent, and cells of
+/// two side-by-side sheet tables alternate row by row, so the table id
+/// decides. Without one, a new table starts where the story changes (a table
+/// in a page footer is not the body table above it) or where rows restart.
+fn split_tables(run: &[Block]) -> Vec<Vec<&Block>> {
+    let mut tables: Vec<Vec<&Block>> = Vec::new();
+    let mut by_id: HashMap<u32, usize> = HashMap::new();
+    let mut anonymous: Option<(usize, BlockStory, u32)> = None;
+
+    for block in run {
+        let Some(cell) = block.cell else { continue };
+        let next = tables.len();
+        let index = match (cell.table, anonymous) {
+            (Some(id), _) => *by_id.entry(id).or_insert(next),
+            (None, Some((index, story, row))) if story == block.story && row <= cell.row => index,
+            (None, _) => next,
+        };
+        if cell.table.is_none() {
+            anonymous = Some((index, block.story, cell.row));
+        }
+        if index == next {
+            tables.push(Vec::new());
+        }
+        tables[index].push(block);
+    }
+    tables
+}
+
+fn render_block(block: &Block, numbering: &mut ListNumbering, out: &mut String, markdown: bool) {
     if block.heading_level > 0 {
-        // Headings get blank lines around them.
         ensure_blank_line(out);
-        out.push_str(&block.text);
-        out.push('\n');
-    } else if block.is_list_item {
-        // List items — prefix with bullet or number.
-        if !already_prefixed(&block.text) {
-            if block.list_ordered {
-                out.push_str("  ");
-                // We don't track the actual index, so just use a dash.
-                out.push_str("- ");
-            } else {
-                out.push_str("- ");
-            }
+        if markdown {
+            let level = block.heading_level.min(6) as usize;
+            out.extend(std::iter::repeat_n('#', level));
+            out.push(' ');
         }
         out.push_str(&block.text);
-        out.push('\n');
+    } else if let Some(item) = block.list_item {
+        out.extend(std::iter::repeat_n("   ", item.depth as usize));
+        let number = item.ordered.then(|| numbering.next(&item));
+        if !already_prefixed(&block.text) {
+            match number {
+                Some(n) => out.push_str(&format!("{n}. ")),
+                None => out.push_str("- "),
+            }
+        }
+        out.push_str(&inline_text(block, markdown));
     } else {
-        // Regular paragraph.
         ensure_blank_line(out);
-        out.push_str(&block.text);
-        out.push('\n');
+        let text = inline_text(block, markdown);
+        if markdown && starts_like_markup(&text) {
+            out.push('\\');
+        }
+        out.push_str(&text);
+    }
+    out.push('\n');
+}
+
+fn inline_text(block: &Block, markdown: bool) -> String {
+    if markdown {
+        format_inline_markdown(block)
+    } else {
+        block.text.clone()
     }
 }
 
-/// Render a single block as Markdown.
-fn render_block_markdown(block: &Block, out: &mut String) {
-    if block.heading_level > 0 {
-        ensure_blank_line(out);
-        let hashes = "#".repeat(block.heading_level.min(6) as usize);
-        out.push_str(&hashes);
-        out.push(' ');
-        out.push_str(&block.text);
-        out.push('\n');
-    } else if block.is_list_item {
-        if !already_prefixed(&block.text) {
-            if block.list_ordered {
-                out.push_str("1. ");
-            } else {
-                out.push_str("- ");
-            }
-        }
-        let formatted = format_inline_markdown(block);
-        out.push_str(&formatted);
-        out.push('\n');
-    } else {
-        ensure_blank_line(out);
-        let formatted = format_inline_markdown(block);
-        out.push_str(&formatted);
-        out.push('\n');
+/// Running numbers of ordered lists, per list and depth.
+#[derive(Default)]
+struct ListNumbering {
+    counters: HashMap<(Option<u32>, u8), i32>,
+}
+
+impl ListNumbering {
+    fn next(&mut self, item: &ListItem) -> i32 {
+        let (group, depth) = (item.group, item.depth);
+        self.counters.retain(|&(g, d), _| g != group || d <= depth);
+        let counter = self.counters.entry((group, depth)).or_default();
+        *counter = item.number.unwrap_or(counter.saturating_add(1));
+        *counter
+    }
+
+    /// A list the source does not identify ends at the next paragraph.
+    fn interrupt(&mut self) {
+        self.counters.retain(|(group, _), _| group.is_some());
     }
 }
 
 /// Apply inline Markdown formatting (bold, italic, links).
-fn format_inline_markdown(block: &Block) -> String {
-    let mut text = block.text.clone();
-
-    // Bold / italic wrapping.
-    if block.is_bold && block.is_italic {
-        text = format!("***{}***", text);
-    } else if block.is_bold {
-        text = format!("**{}**", text);
-    } else if block.is_italic {
-        text = format!("*{}*", text);
+pub(super) fn format_inline_markdown(block: &Block) -> String {
+    let marker = match (block.is_bold, block.is_italic) {
+        (true, true) => "***",
+        (true, false) => "**",
+        (false, true) => "*",
+        (false, false) => "",
+    };
+    let text = format!("{marker}{}{marker}", block.text);
+    match &block.link_url {
+        Some(url) => format!("[{text}]({url})"),
+        None => text,
     }
-
-    // Link wrapping.
-    if let Some(ref url) = block.link_url {
-        text = format!("[{}]({})", text, url);
-    }
-
-    text
 }
 
-/// Check if text already looks like a list item (starts with "- ", "* ", or "1. " etc).
+/// `true` when the text brings its own bullet or number ("- ", "1. ", "12) ").
 fn already_prefixed(text: &str) -> bool {
-    text.starts_with("- ")
-        || text.starts_with("* ")
-        || text.chars().next().is_some_and(|c| c.is_ascii_digit()) && text.contains(". ")
+    let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+    let marker = if (1..=3).contains(&digits) {
+        text[digits..].strip_prefix(['.', ')'])
+    } else {
+        text.strip_prefix(['-', '*', '•'])
+    };
+    marker.is_some_and(|rest| rest.starts_with(' '))
 }
+
+/// `true` when Markdown would read a plain paragraph as a heading, a quote or
+/// a list item.
+fn starts_like_markup(text: &str) -> bool {
+    let after_hashes = text.trim_start_matches('#');
+    let heading =
+        (1..=6).contains(&(text.len() - after_hashes.len())) && after_hashes.starts_with(' ');
+    heading || text.starts_with('>') || text.starts_with("- ") || text.starts_with("+ ")
+}
+
 pub(super) fn ensure_blank_line(out: &mut String) {
     if out.is_empty() {
         return;

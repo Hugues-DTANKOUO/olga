@@ -14,6 +14,7 @@ fn list_depth_jump_at_page_boundary_warns() {
             depth: 0,
             ordered: false,
             list_group: None,
+            number: None,
         },
     )];
     asm.process_page(&page_flush(0, prims_p0));
@@ -25,6 +26,7 @@ fn list_depth_jump_at_page_boundary_warns() {
             depth: 3,
             ordered: false,
             list_group: None,
+            number: None,
         },
     )];
     asm.process_page(&page_flush(1, prims_p1));
@@ -52,6 +54,7 @@ fn list_depth_increment_by_one_no_warning() {
             depth: 0,
             ordered: false,
             list_group: None,
+            number: None,
         },
     )];
     asm.process_page(&page_flush(0, prims_p0));
@@ -63,6 +66,7 @@ fn list_depth_increment_by_one_no_warning() {
             depth: 1,
             ordered: false,
             list_group: None,
+            number: None,
         },
     )];
     asm.process_page(&page_flush(1, prims_p1));

@@ -45,6 +45,10 @@ pub fn attr_value(attr: &quick_xml::events::attributes::Attribute) -> String {
     unescape_xml_entities(&attr.value)
 }
 
+/// Longest entity name looked up: `#x10FFFF`, with room for leading zeros.
+/// Without a bound, a value full of `&` is scanned to its end for each one.
+const MAX_ENTITY_NAME: usize = 16;
+
 /// Decode the five XML predefined entities plus numeric character
 /// references (`&#x2014;`, `&#8212;`). Unknown named entities are passed
 /// through unchanged.
@@ -54,7 +58,10 @@ fn unescape_xml_entities(input: &str) -> String {
     let mut i = 0usize;
     while i < bytes.len() {
         if bytes[i] == b'&'
-            && let Some(end_rel) = input[i + 1..].find(';')
+            && let Some(end_rel) = bytes[i + 1..]
+                .iter()
+                .take(MAX_ENTITY_NAME)
+                .position(|&b| b == b';')
         {
             let end = i + 1 + end_rel;
             let name = &input[i + 1..end];

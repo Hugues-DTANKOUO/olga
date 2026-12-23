@@ -76,6 +76,7 @@ struct ParsedComment {
 /// from a modern reader's perspective).
 pub(in super::super) fn enrich_sheet_comments(
     archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    workbook_path: &str,
     sheet_name: &str,
     sheet_path: &str,
     rels_xml: &[u8],
@@ -143,7 +144,7 @@ pub(in super::super) fn enrich_sheet_comments(
     };
 
     if !threaded_targets.is_empty() {
-        let persons = load_workbook_persons(archive, warnings);
+        let persons = load_workbook_persons(archive, workbook_path, warnings);
         for target in threaded_targets.values() {
             let path = resolve_relationship_target(sheet_path, target);
             let Some(xml) = read_zip_entry_raw(archive, &path, Some(page), warnings) else {
@@ -461,10 +462,11 @@ struct PendingThreaded {
 /// is `<personList>` with `<person id="…" displayName="…"/>` children.
 fn load_workbook_persons(
     archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    workbook_path: &str,
     warnings: &mut Vec<Warning>,
 ) -> HashMap<String, String> {
     let mut people = HashMap::new();
-    let workbook_rels_path = relationships_path_for_part("xl/workbook.xml");
+    let workbook_rels_path = relationships_path_for_part(workbook_path);
     let Some(rels_xml) = read_zip_entry_raw(archive, &workbook_rels_path, None, warnings) else {
         return people;
     };
@@ -480,7 +482,7 @@ fn load_workbook_persons(
         }
     };
     for target in person_targets.values() {
-        let path = resolve_relationship_target("xl/workbook.xml", target);
+        let path = resolve_relationship_target(workbook_path, target);
         let Some(xml) = read_zip_entry_raw(archive, &path, None, warnings) else {
             continue;
         };

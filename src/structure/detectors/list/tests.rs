@@ -190,6 +190,7 @@ fn already_hinted_skipped() {
                     depth: 0,
                     ordered: false,
                     list_group: None,
+                    number: None,
                 },
             )),
         ];

@@ -1,32 +1,49 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use super::types::CellAccumulator;
+use super::types::{CellAccumulator, CellSpec};
 use super::*;
 
 impl Assembler {
-    #[allow(clippy::too_many_arguments)]
+    /// The open table with this identity.
+    pub(super) fn open_table(&mut self, id: Option<u32>) -> Option<&mut OpenTable> {
+        self.open_tables.iter_mut().rev().find(|t| t.id == id)
+    }
+
     pub(super) fn route_to_table(
         &mut self,
         prim: &Primitive,
         page: u32,
-        row: u32,
-        col: u32,
-        rowspan: u32,
-        colspan: u32,
-        is_header: bool,
+        table_id: Option<u32>,
+        spec: CellSpec,
         confidence: f32,
     ) {
+        let CellSpec {
+            row,
+            col,
+            rowspan,
+            colspan,
+            is_header,
+        } = spec;
         let text = Self::text_of(prim);
 
-        let table = self.open_table.get_or_insert_with(|| OpenTable {
-            cells: BTreeMap::new(),
-            start_page: page,
-            end_page: page,
-            bbox: None,
-            min_confidence: confidence,
-            repeated_header_pages: Vec::new(),
-            continuation_row_base: None,
-        });
+        let index = match self.open_tables.iter().rposition(|t| t.id == table_id) {
+            Some(index) => index,
+            None => {
+                self.open_tables.push(OpenTable {
+                    id: table_id,
+                    cells: BTreeMap::new(),
+                    start_page: page,
+                    end_page: page,
+                    bbox: None,
+                    min_confidence: confidence,
+                    repeated_header_pages: Vec::new(),
+                    skipped_rows: BTreeSet::new(),
+                    continuation_row_base: None,
+                });
+                self.open_tables.len() - 1
+            }
+        };
+        let table = &mut self.open_tables[index];
 
         if !table.repeated_header_pages.is_empty()
             && table.repeated_header_pages.contains(&page)
@@ -34,6 +51,7 @@ impl Assembler {
             && let Some(header_cell) = header_row.get(&col)
             && header_cell.text.trim() == text.trim()
         {
+            table.skipped_rows.insert(row);
             return;
         }
 
@@ -85,16 +103,32 @@ impl Assembler {
         cell.confidence = cell.confidence.min(confidence);
     }
 
-    pub(super) fn close_table(&mut self) {
-        let mut table = match self.open_table.take() {
-            Some(t) => t,
-            None => return,
-        };
+    pub(super) fn close_tables(&mut self) {
+        for table in std::mem::take(&mut self.open_tables) {
+            self.emit_table(table);
+        }
+    }
 
+    fn emit_table(&mut self, mut table: OpenTable) {
         let bbox = table.bbox.unwrap_or(BoundingBox::new(0.0, 0.0, 1.0, 1.0));
         let pages = table.start_page..table.end_page + 1;
 
-        let n_rows = table.cells.len() as u32;
+        table
+            .skipped_rows
+            .retain(|row| !table.cells.contains_key(row));
+        if !table.skipped_rows.is_empty() {
+            table.cells = std::mem::take(&mut table.cells)
+                .into_iter()
+                .map(|(row, cells)| {
+                    let skipped = table.skipped_rows.range(..row).count() as u32;
+                    (row - skipped, cells)
+                })
+                .collect();
+        }
+
+        // Rows without any text have no entry, but still count: cells keep
+        // the row number they had in the source.
+        let n_rows = table.cells.keys().last().map_or(0, |last| last + 1);
         let n_cols = table
             .cells
             .values()

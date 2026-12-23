@@ -230,6 +230,7 @@ pub(super) fn emit_definition_term(
                 depth: 0,
                 ordered: false,
                 list_group: None,
+                number: None,
             }),
         },
     );
@@ -262,6 +263,7 @@ pub(super) fn emit_definition_detail(
                 depth: 1,
                 ordered: false,
                 list_group: None,
+                number: None,
             }),
         },
     );

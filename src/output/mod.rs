@@ -34,6 +34,7 @@ pub(crate) mod row_cluster;
 pub(crate) mod rules;
 #[cfg(feature = "pdf")]
 pub mod spatial;
+pub(crate) mod table_grid;
 pub mod text_tree;
 
 /// Output format selection.

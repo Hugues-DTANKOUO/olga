@@ -89,7 +89,7 @@ impl FormatDecoder for XlsxDecoder {
         let mut primitives = Vec::new();
         let mut warnings = Vec::new();
 
-        let (sheet_count, title) = process_sheets(&data, &mut primitives, &mut warnings)?;
+        let sheet_count = process_sheets(&data, &mut primitives, &mut warnings)?;
 
         let metadata = DocumentMetadata {
             format: DocumentFormat::Xlsx,
@@ -99,7 +99,7 @@ impl FormatDecoder for XlsxDecoder {
             encrypted: false,
             text_extraction_allowed: true,
             file_size: data.len() as u64,
-            title,
+            title: None,
         };
 
         // XLSX has no image extraction in v1; sheet-level media ships later.

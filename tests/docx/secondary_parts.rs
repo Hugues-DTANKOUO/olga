@@ -152,8 +152,7 @@ fn footer_table_does_not_collide_with_body_table_in_markdown() {
     let docx = build_docx_with_body_table_and_footer_table();
     let decoder = DocxDecoder::new();
     let result = decoder.decode(docx).unwrap();
-    let markdown =
-        olga::output::prim_spatial::render_markdown(&result.primitives, &result.metadata);
+    let markdown = olga::output::prim_spatial::render_markdown(&result.primitives);
 
     assert!(
         markdown.contains("Expense category"),

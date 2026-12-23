@@ -136,6 +136,7 @@ pub(super) fn emit_option(
         depth,
         ordered,
         list_group: None,
+        number: None,
     }));
     primitives.emit(primitive);
 }

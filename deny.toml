@@ -72,9 +72,6 @@ deny = [
 # upstream version skew so any *new* duplicate still surfaces as a warning.
 # Revisit when the listed transitive consumer publishes a bump.
 skip = [
-    # calamine 0.34 still pulls zip 7; olga uses zip 8 directly for its
-    # own XLSX/DOCX packaging. Drops when calamine bumps past 0.34.
-    { crate = "zip@7.2.0", reason = "calamine 0.34 → zip 7; olga uses zip 8 directly" },
     # pdf_oxide 0.3.36 pulls tiff 0.11 directly *and* image 0.24 → tiff 0.9.
     # Drops when pdf_oxide consolidates its image decoders.
     { crate = "tiff@0.9.1", reason = "image 0.24 → tiff 0.9; pdf_oxide also pulls tiff 0.11 directly" },

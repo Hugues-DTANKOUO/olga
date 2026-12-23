@@ -207,14 +207,12 @@ fn run_process(cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
 
         let t_render = Instant::now();
         let output_string = match format {
-            OutputFormat::Text => olga::output::prim_spatial::render_text(
-                &decode_result.primitives,
-                &decode_result.metadata,
-            ),
-            OutputFormat::Markdown => olga::output::prim_spatial::render_markdown(
-                &decode_result.primitives,
-                &decode_result.metadata,
-            ),
+            OutputFormat::Text => {
+                olga::output::prim_spatial::render_text(&decode_result.primitives)
+            }
+            OutputFormat::Markdown => {
+                olga::output::prim_spatial::render_markdown(&decode_result.primitives)
+            }
             OutputFormat::Json => unreachable!(),
         };
         let render_ms = t_render.elapsed().as_millis();

@@ -114,6 +114,7 @@ impl TableDetector {
 
                 let kind = if row == 0 && is_header_row {
                     HintKind::TableHeader {
+                        row: 0,
                         col: col as u32,
                         rowspan,
                         colspan,
