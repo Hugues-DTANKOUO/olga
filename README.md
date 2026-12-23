@@ -139,7 +139,7 @@ content** than a hand-routed best-of-breed pipeline.
 - **Configurable editorial policies.** Today's conventions (`#ERR:`
   prefix for Excel errors, lowercase booleans, escaped intra-cell
   newlines, hidden-sheet inclusion) are fixed by design. Flags to
-  toggle them are on the roadmap, not in 0.1.
+  toggle them are on the roadmap.
 
 ## Compressing PDFs
 

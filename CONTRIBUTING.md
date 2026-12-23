@@ -24,7 +24,7 @@ olga/                     # Rust workspace root
 ### Rust
 
 ```bash
-rustup toolchain install 1.88   # pinned in Cargo.toml (rust-version)
+rustup toolchain install 1.92   # pinned in Cargo.toml (rust-version)
 cargo build --workspace
 cargo test --workspace --exclude olgadoc
 cargo clippy --workspace --exclude olgadoc --all-targets -- -D warnings
