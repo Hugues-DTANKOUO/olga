@@ -31,6 +31,21 @@ pub(crate) fn open(data: Vec<u8>) -> IdpResult<PdfDocument> {
     Ok(doc)
 }
 
+/// A warning when the file does not end the way a PDF does: a partial download
+/// opens all the same, with the missing objects left out.
+pub(crate) fn truncation_warning(data: &[u8]) -> Option<Warning> {
+    const END_MARKER: &[u8] = b"%%EOF";
+    // Other bytes may follow the marker, zero padding in particular.
+    let end = data.iter().rposition(|&byte| byte != 0)? + 1;
+    let tail = &data[end.saturating_sub(1024)..end];
+    let has_end = tail.windows(END_MARKER.len()).any(|w| w == END_MARKER);
+    (!has_end).then(|| Warning {
+        kind: WarningKind::TruncatedContent,
+        message: "The file has no end marker (%%EOF); part of it may be missing".to_string(),
+        page: None,
+    })
+}
+
 pub(crate) fn page_count(doc: &PdfDocument) -> IdpResult<usize> {
     doc.page_count().map_err(|e| IdpError::Decode {
         context: "PDF page tree".into(),

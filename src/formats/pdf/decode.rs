@@ -20,11 +20,12 @@ use super::types::RawImage;
 
 pub(super) fn decode_pdf(data: Vec<u8>) -> IdpResult<DecodeResult> {
     let file_size = data.len();
+    let truncation = metadata::truncation_warning(&data);
     let doc = metadata::open(data)?;
     let page_count = metadata::page_count(&doc)?;
 
     let mut primitives: Vec<Primitive> = Vec::with_capacity(page_count * 200);
-    let mut warnings: Vec<Warning> = Vec::with_capacity(page_count);
+    let mut warnings: Vec<Warning> = truncation.into_iter().collect();
     let mut images: Vec<ExtractedImage> = Vec::new();
     let mut source_order: u64 = 0;
     let page_dimensions: Vec<PageDimensions> = (0..page_count)

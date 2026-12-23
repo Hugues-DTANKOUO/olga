@@ -1,8 +1,9 @@
 //! Small files built to cost much more than their size.
 
-use olga::api::Document;
+use olga::api::{Document, Error};
 use olga::formats::pdf::PdfDecoder;
 use olga::model::PrimitiveKind;
+use olga::output::spatial;
 use olga::traits::{DecodeResult, FormatDecoder};
 
 use crate::support::pdf::{Pdf, text_at};
@@ -70,4 +71,44 @@ fn search_survives_letters_that_change_length_when_lowercased() {
     let hits = doc.search("NEEDLE");
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].match_text, "needle");
+}
+
+/// A damaged byte in the header of the page object, which pdf_oxide cuts in
+/// the middle of a character.
+#[test]
+fn a_panic_in_the_parser_is_an_error() {
+    let mut pdf = Pdf::new().page("", &text_at(72.0, 700.0, "Here")).build();
+    for id in b"345" {
+        let header = [b'\n', *id, b' ', b'0', b' ', b'o', b'b', b'j'];
+        if let Some(at) = pdf.windows(8).position(|w| w == header) {
+            pdf[at + 2] = 0xB8;
+        }
+    }
+    let decoded = PdfDecoder.decode(pdf.clone()).map(|_| ());
+    let rendered = spatial::render_from_bytes(&pdf, &Default::default()).map(|_| ());
+    for result in [decoded, rendered] {
+        assert!(matches!(result, Err(Error::Decode { .. })), "{result:?}");
+    }
+}
+
+/// Run on a test thread, whose stack is smaller than that of a program.
+#[test]
+fn very_deep_nesting_does_not_overflow_the_stack() {
+    const DEPTH: usize = 50_000;
+    let nested = "[".repeat(DEPTH) + &"]".repeat(DEPTH);
+    let pdf = Pdf::new()
+        .page(&format!("/Nested {nested}"), &text_at(72.0, 700.0, "Here"))
+        .build();
+    let _ = PdfDecoder.metadata(&pdf);
+    let _ = PdfDecoder.decode(pdf.clone());
+    let _ = spatial::render_from_bytes(&pdf, &Default::default());
+}
+
+#[test]
+fn a_file_cut_in_half_is_reported() {
+    let pdf = Pdf::new().page("", &text_at(72.0, 700.0, "Here")).build();
+    let end = pdf.windows(5).rposition(|w| w == b"xref\n");
+    let cut = pdf[..end.expect("cross-reference table")].to_vec();
+    assert!(!has_warning(&decode(pdf), "end marker"));
+    assert!(has_warning(&decode(cut), "end marker"));
 }
