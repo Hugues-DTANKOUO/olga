@@ -14,7 +14,7 @@ pub type SpatialPage = PdfPage;
 /// Render every page of a PDF, blank ones included.
 ///
 /// Fails when the document cannot be opened. A page that cannot be read
-/// reports it in [`PdfPage::error`](SpatialPage::error).
+/// reports it in `error`.
 pub fn render_from_bytes(pdf: &[u8], config: &SpatialConfig) -> IdpResult<Vec<SpatialPage>> {
     render_pdf(pdf, config, "text", write_row)
 }
