@@ -1267,6 +1267,7 @@ dependencies = [
  "clap",
  "criterion",
  "ego-tree",
+ "encoding_rs",
  "env_logger",
  "log",
  "pdf_oxide",

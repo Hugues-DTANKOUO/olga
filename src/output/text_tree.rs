@@ -10,13 +10,21 @@
 //! any markup.  Tables are rendered as aligned columns using Unicode box
 //! drawing or simple ASCII separators.
 
+use std::fmt::Write;
+
 use crate::model::{DocumentNode, NodeKind};
 use crate::structure::StructureResult;
+
+use super::tree_layout::{
+    code_lines, column_widths, ensure_blank_line, list_items, push_hanging, separate_list,
+    table_rows,
+};
 
 /// Render a [`StructureResult`] as plain text.
 pub fn render(result: &StructureResult) -> String {
     let mut out = String::new();
     let mut current_page: u32 = 0;
+    let mut previous: Option<&DocumentNode> = None;
     for child in &result.root.children {
         let node_page = child.source_pages.start;
         if node_page > current_page {
@@ -27,7 +35,9 @@ pub fn render(result: &StructureResult) -> String {
             out.push('\n');
             current_page = node_page;
         }
-        render_node(child, &mut out, 0);
+        separate_list(previous, child, &mut out);
+        render_node(child, &mut out);
+        previous = Some(child);
         if child.source_pages.end > current_page + 1 {
             current_page = child.source_pages.end - 1;
         }
@@ -42,17 +52,14 @@ pub fn render(result: &StructureResult) -> String {
     }
 }
 
-fn render_node(node: &DocumentNode, out: &mut String, depth: usize) {
+fn render_node(node: &DocumentNode, out: &mut String) {
     match &node.kind {
-        NodeKind::Document => {
+        NodeKind::Document | NodeKind::Section { .. } => {
+            let mut previous: Option<&DocumentNode> = None;
             for child in &node.children {
-                render_node(child, out, depth);
-            }
-        }
-
-        NodeKind::Section { .. } => {
-            for child in &node.children {
-                render_node(child, out, depth);
+                separate_list(previous, child, out);
+                render_node(child, out);
+                previous = Some(child);
             }
         }
 
@@ -69,38 +76,31 @@ fn render_node(node: &DocumentNode, out: &mut String, depth: usize) {
             out.push('\n');
         }
 
-        NodeKind::List { .. } => {
-            ensure_blank_line(out);
-            let mut index = 1u32;
-            for child in &node.children {
-                if let NodeKind::ListItem { text } = &child.kind {
-                    let prefix = if matches!(node.kind, NodeKind::List { ordered: true }) {
-                        format!("{}. ", index)
-                    } else {
-                        "- ".to_string()
-                    };
-                    let indent = "  ".repeat(depth);
-                    out.push_str(&indent);
-                    out.push_str(&prefix);
-                    out.push_str(text.trim());
-                    out.push('\n');
-                    index += 1;
-                }
+        NodeKind::List { ordered } => {
+            for (depth, rank, text) in list_items(node) {
+                let indent = depth * 2;
+                let marker = if *ordered {
+                    format!("{rank}. ")
+                } else {
+                    "- ".to_string()
+                };
+                out.extend(std::iter::repeat_n(' ', indent));
+                out.push_str(&marker);
+                push_hanging(out, text.trim(), indent + marker.len());
+                out.push('\n');
             }
         }
 
         NodeKind::ListItem { text } => {
             // Standalone list item (shouldn't happen normally, but handle gracefully).
-            let indent = "  ".repeat(depth);
-            out.push_str(&indent);
             out.push_str("- ");
-            out.push_str(text.trim());
+            push_hanging(out, text.trim(), 2);
             out.push('\n');
         }
 
-        NodeKind::Table { rows, cols } => {
+        NodeKind::Table { .. } => {
             ensure_blank_line(out);
-            render_table(node, *rows as usize, *cols as usize, out);
+            render_table(node, out);
             out.push('\n');
         }
 
@@ -110,7 +110,7 @@ fn render_node(node: &DocumentNode, out: &mut String, depth: usize) {
 
         NodeKind::CodeBlock { text, .. } => {
             ensure_blank_line(out);
-            out.push_str(text.trim());
+            out.push_str(code_lines(text));
             out.push('\n');
         }
 
@@ -165,98 +165,30 @@ fn render_node(node: &DocumentNode, out: &mut String, depth: usize) {
 }
 
 /// Render a table as aligned ASCII columns.
-fn render_table(table_node: &DocumentNode, _rows: usize, cols: usize, out: &mut String) {
-    // Collect cell texts into a grid.
-    let mut grid: Vec<Vec<String>> = Vec::new();
+fn render_table(table: &DocumentNode, out: &mut String) {
+    let rows: Vec<Vec<String>> = table_rows(table)
+        .into_iter()
+        .map(|row| {
+            row.into_iter()
+                .map(|cell| cell.trim().replace('\n', " "))
+                .collect()
+        })
+        .collect();
+    let widths = column_widths(&rows);
 
-    for row_node in &table_node.children {
-        match &row_node.kind {
-            NodeKind::TableRow => {
-                let mut row_cells: Vec<(u32, String)> = Vec::new();
-                for cell_node in &row_node.children {
-                    if let NodeKind::TableCell { col, text, .. } = &cell_node.kind {
-                        row_cells.push((*col, text.clone()));
-                    }
-                }
-                row_cells.sort_by_key(|(c, _)| *c);
-
-                let mut row = vec![String::new(); cols];
-                for (c, text) in row_cells {
-                    if (c as usize) < cols {
-                        row[c as usize] = text;
-                    }
-                }
-                grid.push(row);
-            }
-            NodeKind::TableCell { col, text, .. } => {
-                // Direct child cell (no row wrapper) — ensure grid has enough rows.
-                if grid.is_empty() {
-                    grid.push(vec![String::new(); cols]);
-                }
-                let last = grid.last_mut().expect("just ensured non-empty");
-                if (*col as usize) < cols {
-                    last[*col as usize] = text.clone();
-                }
-            }
-            _ => {}
+    for (index, row) in rows.iter().enumerate() {
+        for (column, (cell, width)) in row.iter().zip(&widths).enumerate() {
+            let separator = if column > 0 { " | " } else { "" };
+            // Writing to a String cannot fail.
+            let _ = write!(out, "{separator}{cell:<width$}");
         }
-    }
-
-    if grid.is_empty() {
-        return;
-    }
-
-    // Compute column widths.
-    let mut widths = vec![0usize; cols];
-    for row in &grid {
-        for (i, cell) in row.iter().enumerate() {
-            if i < cols {
-                widths[i] = widths[i].max(cell.len());
-            }
-        }
-    }
-    // Minimum width of 3 for readability.
-    for w in &mut widths {
-        if *w < 3 {
-            *w = 3;
-        }
-    }
-
-    // Render rows.
-    for (i, row) in grid.iter().enumerate() {
-        let line: Vec<String> = row
-            .iter()
-            .enumerate()
-            .map(|(j, cell)| {
-                if j < widths.len() {
-                    format!("{:<width$}", cell, width = widths[j])
-                } else {
-                    cell.clone()
-                }
-            })
-            .collect();
-        out.push_str(&line.join(" | "));
         out.push('\n');
-
-        // Separator after header row.
-        if i == 0 {
-            let sep: Vec<String> = widths.iter().map(|w| "-".repeat(*w)).collect();
-            out.push_str(&sep.join("-+-"));
+        if index == 0 {
+            for (column, width) in widths.iter().enumerate() {
+                let separator = if column > 0 { "-+-" } else { "" };
+                let _ = write!(out, "{separator}{:-<width$}", "");
+            }
             out.push('\n');
-        }
-    }
-}
-
-/// Ensure there's a blank line before the next block element.
-fn ensure_blank_line(out: &mut String) {
-    if out.is_empty() {
-        return;
-    }
-    if !out.ends_with("\n\n") {
-        if out.ends_with('\n') {
-            out.push('\n');
-        } else {
-            out.push_str("\n\n");
         }
     }
 }

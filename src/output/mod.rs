@@ -35,6 +35,7 @@ pub(crate) mod rules;
 #[cfg(feature = "pdf")]
 pub mod spatial;
 pub mod text_tree;
+mod tree_layout;
 
 /// Output format selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

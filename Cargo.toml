@@ -39,7 +39,7 @@ default = ["xlsx", "pdf", "docx", "html"]
 xlsx = ["dep:calamine", "_ooxml"]
 pdf = ["dep:pdf_oxide"]
 docx = ["_ooxml"]
-html = ["dep:scraper", "dep:ego-tree"]
+html = ["dep:scraper", "dep:ego-tree", "dep:encoding_rs"]
 
 # Private umbrella : pulled in by `xlsx` and `docx`. Both OOXML
 # formats share quick-xml (parsing) + zip (archive reading). Listing
@@ -67,6 +67,7 @@ clap = { version = "4", features = ["derive"] }
 calamine = { version = "0.40", features = ["dates"], optional = true }
 pdf_oxide = { version = "0.3.78", optional = true }
 ego-tree = { version = "0.11", optional = true }
+encoding_rs = { version = "0.8", optional = true }
 scraper = { version = "0.29", optional = true }
 quick-xml = { version = "0.43", optional = true }
 zip = { version = "9.10", default-features = false, features = ["deflate"], optional = true }
