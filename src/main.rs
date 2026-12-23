@@ -45,6 +45,12 @@ fn main() {
             limit,
         }) => run_search(input, query, *page, *limit, &cli),
         Some(Commands::Pages { input, page }) => run_pages(input, *page, &cli),
+        #[cfg(feature = "compress")]
+        Some(Commands::Compress {
+            input,
+            level,
+            target_size,
+        }) => run_compress(input, *level, *target_size, &cli),
         None => run_process(&cli),
     };
 
@@ -371,6 +377,22 @@ fn write_output(
 
 fn run_inspect(input: &Path, cli: &Cli) -> Result<(), Box<dyn std::error::Error>> {
     let json = commands::inspect(input)?;
+    println!("{}", json_string(&json, cli)?);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Compress command
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "compress")]
+fn run_compress(
+    input: &Path,
+    level: cli::Level,
+    target_size: Option<usize>,
+    cli: &Cli,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let json = commands::compress(input, cli.output.as_deref(), level, target_size)?;
     println!("{}", json_string(&json, cli)?);
     Ok(())
 }

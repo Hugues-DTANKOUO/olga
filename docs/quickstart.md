@@ -97,6 +97,20 @@ variants in the `JsonElement` union — see the
 [JSON tree reference](./api/json_tree.md) for the full schema. Mypy
 narrows each branch to the exact variant its `type` literal identifies.
 
+## Compressing a PDF
+
+```python
+from pathlib import Path
+
+data, report = olgadoc.compress_pdf(
+    Path("scan.pdf").read_bytes(),
+    target_size=4_000_000,        # optional: what a form accepts
+)
+Path("scan.small.pdf").write_bytes(data)
+if report["target_met"] is False:
+    print("as small as it gets while staying readable")
+```
+
 ## Next steps
 
 - Browse the [API reference](./api/index.md) for every type and method.

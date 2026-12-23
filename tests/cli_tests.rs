@@ -240,3 +240,46 @@ fn default_process_command_still_produces_json() {
     // The default payload carries the structure tree, not the Brick E shape.
     assert!(json.is_object() || json.is_array());
 }
+
+// ---------------------------------------------------------------------------
+// compress
+// ---------------------------------------------------------------------------
+
+#[cfg(feature = "compress")]
+#[test]
+fn compress_writes_a_readable_document_and_reports() {
+    let folder = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("cli_compress");
+    std::fs::create_dir_all(&folder).unwrap();
+    let input = folder.join("report.pdf");
+    std::fs::copy(corpus("pdf/multi_page_stress.pdf"), &input).unwrap();
+    let input = input.to_str().unwrap();
+
+    let json = run_json(&[
+        "compress",
+        input,
+        "--level",
+        "lossless",
+        "--target-size",
+        "1MB",
+    ]);
+    assert_eq!(json["level"], "lossless");
+    assert_eq!(json["target_met"], true);
+    let output = json["output"].as_str().unwrap();
+    assert!(output.ends_with("report.compressed.pdf"), "{output}");
+    let size = std::fs::metadata(output).unwrap().len();
+    assert_eq!(json["compressed_size"], size);
+    assert!(size < json["original_size"].as_u64().unwrap());
+
+    #[cfg(feature = "pdf")]
+    {
+        let text = |path| run_json(&["search", path, "the"])["hits"].clone();
+        assert_eq!(text(input), text(output));
+    }
+
+    // The original is never replaced.
+    let mut command = Command::cargo_bin("olga").unwrap();
+    command
+        .args(["compress", input, "-o", input])
+        .assert()
+        .failure();
+}

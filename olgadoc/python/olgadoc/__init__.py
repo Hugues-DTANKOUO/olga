@@ -43,6 +43,9 @@ from .olgadoc import (
 from .olgadoc import (
     __version__ as __version__,
 )
+from .olgadoc import (
+    compress_pdf as compress_pdf,
+)
 
 # ---------------------------------------------------------------------------
 # Enumerated literals
@@ -51,6 +54,8 @@ from .olgadoc import (
 HealthLabel = Literal["ok", "degraded", "blocked"]
 FormatName = Literal["PDF", "DOCX", "XLSX", "HTML"]
 FormatHint = Literal["pdf", "docx", "docm", "xlsx", "xls", "html", "htm"]
+
+CompressionLevel = Literal["lossless", "balanced", "small"]
 
 HealthIssueKind = Literal[
     "Encrypted",
@@ -580,9 +585,43 @@ class DocumentJson(TypedDict, total=False):
     warnings: List[JsonWarning]
 
 
+# ---------------------------------------------------------------------------
+# Compression
+# ---------------------------------------------------------------------------
+
+
+class CompressedImageCounts(TypedDict, total=False):
+    """What became of the images of a compressed PDF."""
+
+    layered: Required[int]
+    """Scanned pages split into ink, colours and paper."""
+    reduced: Required[int]
+    """Photographs stored with less detail."""
+    recoded: Required[int]
+    """Images coded more tightly, with the same pixels."""
+    kept: Required[int]
+    """Images left as they were."""
+
+
+class CompressionReport(TypedDict, total=False):
+    """What :func:`compress_pdf` did."""
+
+    original_size: Required[int]
+    compressed_size: Required[int]
+    pages: Required[int]
+    images: Required[CompressedImageCounts]
+    target_met: Required[Optional[bool]]
+    """Whether ``target_size`` was reached, ``None`` when there was none."""
+    unchanged: Required[Optional[Literal["signed", "already_compact"]]]
+    """Why the document was returned as it came, ``None`` when it was not."""
+
+
 __all__ = [
     "BoundingBox",
     "Chunk",
+    "CompressedImageCounts",
+    "CompressionLevel",
+    "CompressionReport",
     "Document",
     "DocumentJson",
     "ExtractedImage",
@@ -629,4 +668,5 @@ __all__ = [
     "Table",
     "TableCell",
     "__version__",
+    "compress_pdf",
 ]

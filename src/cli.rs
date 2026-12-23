@@ -7,6 +7,7 @@
 //! olga inspect <INPUT>                   — Enriched metadata + health report
 //! olga search  <INPUT> <QUERY>           — Case-insensitive text search
 //! olga pages   <INPUT> [--page N]        — Page summary (or single-page text)
+//! olga compress <INPUT> [-o FILE]        — Store a PDF in less room
 //! ```
 
 use std::io::IsTerminal;
@@ -108,6 +109,38 @@ pub enum Commands {
         #[arg(long, value_name = "N")]
         page: Option<usize>,
     },
+
+    /// Store a PDF in less room, without visible loss.
+    ///
+    /// Writes to `--output`, or next to the original as
+    /// `name.compressed.pdf`, and prints a JSON report.
+    #[cfg(feature = "compress")]
+    Compress {
+        /// Input document path (PDF).
+        #[arg(value_name = "INPUT")]
+        input: PathBuf,
+
+        /// How much the images may change.
+        #[arg(long, value_enum, default_value_t = Level::Balanced)]
+        level: Level,
+
+        /// Lower the detail step by step until the document fits, for
+        /// example 4MB. The report says whether it was possible.
+        #[arg(long, value_name = "SIZE", value_parser = crate::commands::parse_size)]
+        target_size: Option<usize>,
+    },
+}
+
+/// Detail kept by `olga compress`.
+#[cfg(feature = "compress")]
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub enum Level {
+    /// Keep every pixel.
+    Lossless,
+    /// No visible difference at reading size.
+    Balanced,
+    /// Sharp text, lighter photographs.
+    Small,
 }
 
 impl Cli {
@@ -117,6 +150,8 @@ impl Cli {
             Some(Commands::Inspect { input }) => Some(input),
             Some(Commands::Search { input, .. }) => Some(input),
             Some(Commands::Pages { input, .. }) => Some(input),
+            #[cfg(feature = "compress")]
+            Some(Commands::Compress { input, .. }) => Some(input),
             None => self.input.as_ref(),
         }
     }

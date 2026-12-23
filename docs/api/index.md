@@ -12,6 +12,10 @@ stay in sync with the code.
 - [`Processability`](./processability.md) — health report for an opened
   document.
 
+## Functions
+
+- [`compress_pdf`](./compression.md) — store a PDF in less room.
+
 ## Exceptions
 
 ::: olgadoc.OlgaError

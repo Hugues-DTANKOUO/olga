@@ -20,9 +20,9 @@ env:
   # Toolchain pinned for the lint/format/audit jobs where we want
   # deterministic output. The ``test`` matrix separately exercises
   # stable/beta/nightly so we catch upcoming compiler changes.
-  RUST_TOOLCHAIN: "1.91"
+  RUST_TOOLCHAIN: "1.92"
   # Force Node.js 24 for every JavaScript action in this workflow,
-  # including transitive ones. codecov/codecov-action@v5 still pins
+  # including transitive ones. codecov/codecov-action@v7 still pins
   # actions/github-script@v7 (Node 20) internally, which triggers
   # GitHub's deprecation warning in the coverage job. This opt-in is
   # the official workaround; drop it once all upstream actions ship
@@ -37,7 +37,7 @@ jobs:
     name: fmt
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -55,7 +55,7 @@ jobs:
     name: clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -91,7 +91,7 @@ jobs:
           - os: ubuntu-latest
             rust: nightly
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -128,7 +128,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -167,7 +167,7 @@ jobs:
       run:
         working-directory: olgadoc
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -183,7 +183,7 @@ jobs:
             olgadoc
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -246,10 +246,10 @@ jobs:
           - { os: macos, target: aarch64-apple-darwin, runner: macos-latest, zig: true }
           - { os: windows, target: x86_64-pc-windows-msvc, runner: windows-latest, zig: false }
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -269,7 +269,7 @@ jobs:
           manylinux: ${{ matrix.target.os == 'linux' && 'auto' || '' }}
 
       - name: Upload wheel artefact
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: wheels-${{ matrix.target.target }}
           path: olgadoc/dist/*.whl
@@ -286,7 +286,7 @@ jobs:
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main' || github.event_name == 'pull_request'
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -325,7 +325,7 @@ jobs:
 
       - name: Upload coverage to Codecov
         if: always()
-        uses: codecov/codecov-action@v5
+        uses: codecov/codecov-action@v7
         with:
           files: ./lcov.info
           token: ${{ secrets.CODECOV_TOKEN }}
@@ -343,7 +343,7 @@ jobs:
     name: bench (compile only)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -365,7 +365,7 @@ jobs:
     name: audit
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: cargo audit
         uses: actions-rust-lang/audit@v1
@@ -378,7 +378,7 @@ jobs:
     name: deny
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: cargo deny check
         uses: EmbarkStudios/cargo-deny-action@v2

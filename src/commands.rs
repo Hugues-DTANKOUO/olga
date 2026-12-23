@@ -7,6 +7,12 @@
 //! rather than reaching into decoders directly. That keeps the CLI honest:
 //! anything it can show, a library consumer can compute too.
 
+#[cfg(feature = "compress")]
+mod compress;
+
+#[cfg(feature = "compress")]
+pub use compress::{compress, parse_size};
+
 use std::path::Path;
 
 use serde_json::{Value, json};

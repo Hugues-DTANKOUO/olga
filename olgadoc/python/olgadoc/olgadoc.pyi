@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from olgadoc import (
     Chunk,
+    CompressionLevel,
+    CompressionReport,
     DocumentJson,
     ExtractedImage,
     FormatHint,
@@ -513,3 +515,36 @@ class Document:
         """
 
     def __repr__(self) -> str: ...
+
+# ---------------------------------------------------------------------------
+# Functions
+# ---------------------------------------------------------------------------
+
+def compress_pdf(
+    data: bytes,
+    *,
+    level: CompressionLevel = "balanced",
+    target_size: int | None = None,
+) -> tuple[bytes, CompressionReport]:
+    """Store a PDF in less room, without visible loss.
+
+    Scanned pages are split into sharp text and light colours, photographs
+    get the resolution their size on the page calls for, and everything else
+    is coded more tightly. Digitally signed documents come back unchanged.
+
+    Args:
+        data: The bytes of the document.
+        level: ``"lossless"`` keeps every pixel, ``"balanced"`` shows no
+            difference at reading size, ``"small"`` lightens photographs.
+        target_size: Lower the detail step by step until the document fits
+            in this many bytes, as far as it stays readable. The report's
+            ``target_met`` tells whether it was possible.
+
+    Returns:
+        The bytes of the compressed document and a
+        :class:`CompressionReport`.
+
+    Raises:
+        OlgaError: If the document is not a PDF, is encrypted, or is too
+            damaged to be rewritten safely.
+    """

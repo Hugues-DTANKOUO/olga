@@ -27,6 +27,8 @@
 //! - [`model::PageDimensions`] — page size, rotation, and coordinate normalization
 
 pub mod api;
+#[cfg(feature = "compress")]
+pub mod compress;
 pub mod error;
 pub mod formats;
 pub mod model;

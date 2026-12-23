@@ -35,6 +35,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 
 use olga::api;
+use olga::compress::{CompressOptions, CompressionLevel};
 use olga::error::IdpError;
 
 // ---------------------------------------------------------------------------
@@ -943,6 +944,55 @@ fn parse_format_hint(s: &str) -> PyResult<api::Format> {
 }
 
 // ---------------------------------------------------------------------------
+// Compression
+// ---------------------------------------------------------------------------
+
+/// Store a PDF in less room, without visible loss.
+///
+/// Args:
+///     data: The bytes of the document.
+///     level: ``"lossless"``, ``"balanced"`` or ``"small"``.
+///     target_size: Lower the detail step by step until the document fits
+///         in this many bytes, as far as it stays readable.
+///
+/// Returns:
+///     The bytes of the compressed document and a report of what was done.
+///
+/// Raises:
+///     OlgaError: If the document is not a PDF, is encrypted, or is too
+///         damaged to be rewritten safely.
+#[pyfunction]
+#[pyo3(signature = (data, *, level = "balanced", target_size = None))]
+fn compress_pdf<'py>(
+    py: Python<'py>,
+    data: &[u8],
+    level: &str,
+    target_size: Option<usize>,
+) -> PyResult<(Bound<'py, PyBytes>, Py<PyAny>)> {
+    let level = match level {
+        "lossless" => CompressionLevel::Lossless,
+        "balanced" => CompressionLevel::Balanced,
+        "small" => CompressionLevel::Small,
+        other => {
+            return Err(OlgaError::new_err(format!(
+                "unknown level '{other}' (expected: lossless, balanced, small)"
+            )));
+        }
+    };
+    let mut options = CompressOptions::new(level);
+    options.target_size = target_size;
+    let result = py
+        .detach(|| olga::compress::compress_pdf(data, &options))
+        .map_err(to_py_err)?;
+    let report =
+        serde_json::to_value(&result.report).map_err(|e| OlgaError::new_err(e.to_string()))?;
+    Ok((
+        PyBytes::new(py, &result.data),
+        json_value_to_py(py, &report)?,
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // Module init
 // ---------------------------------------------------------------------------
 
@@ -953,5 +1003,6 @@ fn olgadoc(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDocument>()?;
     m.add_class::<PyPage>()?;
     m.add_class::<PyProcessability>()?;
+    m.add_function(wrap_pyfunction!(compress_pdf, m)?)?;
     Ok(())
 }

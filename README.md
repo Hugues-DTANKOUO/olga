@@ -141,6 +141,27 @@ content** than a hand-routed best-of-breed pipeline.
   newlines, hidden-sheet inclusion) are fixed by design. Flags to
   toggle them are on the roadmap, not in 0.1.
 
+## Compressing PDFs
+
+Most of the weight of a scanned PDF is a photograph of white paper.
+`compress` stores the same document in less room:
+
+```python
+data, report = olgadoc.compress_pdf(open("scan.pdf", "rb").read())
+print(report["original_size"], "→", report["compressed_size"])
+```
+
+- **Scanned pages** are split into ink, colours and paper. The text keeps
+  its scanned shapes at up to 300 dpi: nothing is recognized, retyped or
+  substituted.
+- **Photographs** get the resolution their size on the page calls for.
+- **Text, fonts, links, forms and tags** are kept, and coded more tightly.
+
+Each layered page is compared with the scan before it is accepted, and
+the result is read back before it is returned. Signed documents come back
+untouched, encrypted ones are refused. It is deterministic, offline, and
+pure Rust. Three levels: `lossless`, `balanced` (default), `small`.
+
 ## CLI
 
 ```bash
@@ -149,6 +170,7 @@ olga report.pdf --format markdown      # or Markdown / plain text
 olga inspect report.pdf                # metadata, page count, health report
 olga search  report.pdf "revenue"      # case-insensitive full-text search
 olga pages   report.pdf --page 3       # one specific page
+olga compress scan.pdf --target-size 4MB  # same document, fewer bytes
 ```
 
 `olga --help` and `olga <subcommand> --help` list every flag.
