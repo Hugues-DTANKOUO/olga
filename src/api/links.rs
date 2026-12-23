@@ -1,6 +1,6 @@
 //! `Link` — hyperlinks extracted from the document.
 //!
-//! Hyperlinks flow through the pipeline as `HintKind::Link { url }` semantic
+//! Hyperlinks flow through the pipeline as `HintKind::Link` semantic
 //! hints attached to text primitives. All three rich formats converge on this
 //! representation:
 //!
@@ -9,9 +9,10 @@
 //! - **DOCX**: `<w:hyperlink>` wrappers tag their inner text runs.
 //! - **HTML**: `<a href>` elements tag their inner text nodes.
 //!
-//! The public API walks the decoded primitive stream, picks out the ones
-//! carrying a `Link` hint, and collapses consecutive same-URL runs on the
-//! same page into a single [`Link`] entry.
+//! The public API walks the decoded primitive stream, picks out every `Link`
+//! hint, and collapses consecutive same-URL runs on the same page into a
+//! single [`Link`] entry. A hint naming the words it is set on (a link amid a
+//! paragraph) is an entry of its own.
 //!
 //! # Why consecutive-run coalescing?
 //!
@@ -35,7 +36,7 @@ use crate::model::{BoundingBox, HintKind, Primitive, PrimitiveKind};
 /// link (see the module docs for the coalescing rules).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Link {
-    /// Anchor text (concatenation of every coalesced primitive's content).
+    /// Anchor text: the words the link is set on.
     pub text: String,
     /// Target URL, taken verbatim from the `HintKind::Link` hint.
     pub url: String,
@@ -47,57 +48,52 @@ pub struct Link {
 
 /// Collect every link in the document, in source order.
 ///
-/// Primitives are scanned in the order decoders emitted them. Consecutive
-/// runs sharing a page + URL are coalesced.
+/// Primitives are scanned in the order decoders emitted them. A link that
+/// covers whole primitives is one entry however many it covers; links set on
+/// parts of a primitive are one entry each.
 pub(crate) fn collect_links(primitives: &[Primitive]) -> Vec<Link> {
     let mut out: Vec<Link> = Vec::new();
-    let mut expected_next_source: Option<u64> = None;
+    // Source order at which the last link would go on.
+    let mut continues_at: Option<u64> = None;
 
     for prim in primitives {
-        // Only text primitives carry link hints, and only ones with a URL count.
-        let content = match &prim.kind {
-            PrimitiveKind::Text { content, .. } if !content.is_empty() => content,
-            _ => {
-                expected_next_source = None;
-                continue;
-            }
-        };
-        let url = prim.hints.iter().find_map(|h| match &h.kind {
-            HintKind::Link { url } if !url.is_empty() => Some(url.clone()),
-            _ => None,
-        });
-        let Some(url) = url else {
-            expected_next_source = None;
+        let mut expected = continues_at.take();
+        let PrimitiveKind::Text { content, .. } = &prim.kind else {
             continue;
         };
-
-        // 1-based page on the public API.
+        if content.is_empty() {
+            continue;
+        }
         let page = prim.page.saturating_add(1);
 
-        // Coalesce when the prior link is on the same page, shares the URL,
-        // and the current primitive's source_order is exactly the expected
-        // successor (i.e., the text run is contiguous in the decoder output).
-        let coalesce = matches!(
-            (out.last(), expected_next_source),
-            (Some(last), Some(expected))
-                if last.page == page
-                    && last.url == url
-                    && prim.source_order == expected
-        );
-
-        if coalesce {
-            let last = out.last_mut().expect("checked above");
-            last.text.push_str(content);
-            last.bbox = last.bbox.merge(&prim.bbox);
-        } else {
+        for hint in &prim.hints {
+            let HintKind::Link { url, text } = &hint.kind else {
+                continue;
+            };
+            if url.is_empty() {
+                continue;
+            }
+            if text.is_none() {
+                continues_at = prim.source_order.checked_add(1);
+                if expected.take() == Some(prim.source_order)
+                    && let Some(last) = out.last_mut()
+                    && last.page == page
+                    && last.url == *url
+                {
+                    last.text.push_str(content);
+                    last.bbox = last.bbox.merge(&prim.bbox);
+                    continue;
+                }
+            } else {
+                continues_at = None;
+            }
             out.push(Link {
-                text: content.clone(),
-                url,
+                text: text.as_ref().unwrap_or(content).clone(),
+                url: url.clone(),
                 page,
                 bbox: prim.bbox,
             });
         }
-        expected_next_source = Some(prim.source_order.saturating_add(1));
     }
 
     out

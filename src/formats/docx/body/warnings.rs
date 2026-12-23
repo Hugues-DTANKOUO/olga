@@ -1,13 +1,12 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use crate::error::{Warning, WarningKind};
 
-use super::super::types::{NumberingLevel, ParagraphContext, PartContext};
+use super::super::types::PartContext;
 use super::state::{
     DocxWarningContext, MediaAmbiguitySummary, ScopedIssueKind, ScopedIssueSummary, WarningScopeRef,
 };
-use super::tables::ActiveTableState;
-use super::tables::FlatteningSummary;
+use super::tables::{FlatteningSummary, TableStack};
 
 pub(super) fn docx_story_scope_location(
     part_ctx: PartContext,
@@ -25,7 +24,7 @@ pub(super) fn docx_story_scope_location(
 }
 
 pub(super) fn docx_warning_scope_location(
-    table_stack: &[ActiveTableState],
+    table_stack: &TableStack,
     part_ctx: PartContext,
     story_id: Option<&str>,
     current_page: u32,
@@ -34,7 +33,7 @@ pub(super) fn docx_warning_scope_location(
 }
 
 pub(super) fn docx_warning_scope_key(
-    table_stack: &[ActiveTableState],
+    table_stack: &TableStack,
     part_ctx: PartContext,
     story_id: Option<&str>,
     current_page: u32,
@@ -43,7 +42,7 @@ pub(super) fn docx_warning_scope_key(
 }
 
 pub(super) fn docx_warning_scope(
-    table_stack: &[ActiveTableState],
+    table_stack: &TableStack,
     part_ctx: PartContext,
     story_id: Option<&str>,
     current_page: u32,
@@ -62,20 +61,11 @@ pub(super) fn docx_warning_scope(
 }
 
 pub(super) fn warn_unresolved_docx_numbering(
-    para: &ParagraphContext,
-    numbering: &HashMap<(String, u8), NumberingLevel>,
+    num_id: &str,
+    level: u8,
     warning_scope: WarningScopeRef<'_>,
     warning_ctx: &mut DocxWarningContext<'_>,
 ) {
-    let Some(num_id) = &para.num_id else {
-        return;
-    };
-
-    let level = para.num_level.unwrap_or(0);
-    if numbering.contains_key(&(num_id.clone(), level)) {
-        return;
-    }
-
     push_unique_warning(
         warning_ctx.warnings,
         warning_ctx.warning_dedup_keys,
@@ -103,7 +93,7 @@ pub(super) fn warn_unresolved_docx_numbering(
 
 pub(super) fn record_media_ambiguity_summary(
     summaries: &mut BTreeMap<String, MediaAmbiguitySummary>,
-    table_stack: &[ActiveTableState],
+    table_stack: &TableStack,
     part_ctx: PartContext,
     story_id: Option<&str>,
     current_page: u32,
@@ -266,7 +256,7 @@ pub(super) fn push_unique_warning(
 }
 
 pub(super) fn emit_flattening_summary_warnings(
-    summaries: &BTreeMap<(u64, u32, u32), FlatteningSummary>,
+    summaries: &BTreeMap<(u32, u32, u32), FlatteningSummary>,
     warnings: &mut Vec<Warning>,
 ) {
     for summary in summaries.values() {

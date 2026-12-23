@@ -2,12 +2,13 @@
 
 use std::collections::HashMap;
 use std::io::Cursor;
+use std::rc::Rc;
 
 use quick_xml::events::Event;
 use quick_xml::reader::Reader;
 
 use crate::error::{IdpError, IdpResult, Warning, WarningKind};
-use crate::formats::package::{decode_xml, read_part};
+use crate::formats::package::{decode_xml, read_part, resolve_part_path};
 use crate::formats::xml_utils::{attr_value, local_name};
 
 use super::types::{DocxPackageIssueCounts, RelType, Relationship};
@@ -59,32 +60,51 @@ pub(crate) struct DocumentPageCounts {
     pub explicit_pages: Option<u32>,
 }
 
-pub(crate) fn collect_media(
-    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
-    rels: &HashMap<String, Relationship>,
-    warnings: &mut Vec<Warning>,
-    package_issue_counts: &mut DocxPackageIssueCounts,
-) -> HashMap<String, Vec<u8>> {
-    let mut media = HashMap::new();
-    for (rid, rel) in rels {
-        if rel.rel_type == RelType::Image && !rel.is_external {
-            let path = format!("{}{}", super::PATH_WORD_PREFIX, rel.target);
-            match read_zip_entry(archive, &path) {
-                Ok(data) => {
-                    media.insert(rid.clone(), data);
-                }
-                Err(_) => {
-                    package_issue_counts.missing_media_payloads += 1;
-                    warnings.push(Warning {
-                        kind: WarningKind::MissingMedia,
-                        message: format!("Media not found in ZIP: {} (rel {})", path, rid),
-                        page: None,
-                    });
-                }
+/// Image payloads of one part, by relationship id.
+pub(crate) type PartMedia = HashMap<String, Rc<Vec<u8>>>;
+
+/// Images already read, by path: headers often repeat the same logo.
+#[derive(Default)]
+pub(crate) struct MediaCache {
+    payloads: HashMap<String, Option<Rc<Vec<u8>>>>,
+}
+
+impl MediaCache {
+    /// Load the images `source` refers to.
+    pub(crate) fn collect(
+        &mut self,
+        archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+        source: &str,
+        rels: &HashMap<String, Relationship>,
+        warnings: &mut Vec<Warning>,
+        package_issue_counts: &mut DocxPackageIssueCounts,
+    ) -> PartMedia {
+        let mut images: Vec<(&String, &Relationship)> = rels
+            .iter()
+            .filter(|(_, rel)| rel.rel_type == RelType::Image && !rel.is_external)
+            .collect();
+        images.sort_by_key(|(id, _)| id.as_str());
+
+        let mut media = PartMedia::new();
+        for (id, rel) in images {
+            let path = resolve_part_path(source, &rel.target);
+            let payload = self
+                .payloads
+                .entry(path.clone())
+                .or_insert_with(|| read_zip_entry_opt(archive, &path).map(Rc::new));
+            if let Some(payload) = payload {
+                media.insert(id.clone(), Rc::clone(payload));
+            } else {
+                package_issue_counts.missing_media_payloads += 1;
+                warnings.push(Warning {
+                    kind: WarningKind::MissingMedia,
+                    message: format!("Media not found in ZIP: {path} (rel {id})"),
+                    page: None,
+                });
             }
         }
+        media
     }
-    media
 }
 
 // ---------------------------------------------------------------------------

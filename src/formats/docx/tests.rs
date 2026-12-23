@@ -129,13 +129,6 @@ fn style_resolution_with_inheritance() {
 }
 
 #[test]
-fn is_w_element_checks() {
-    assert!(is_w_element("w:p"));
-    assert!(is_w_element("p"));
-    assert!(!is_w_element("a:blip"));
-}
-
-#[test]
 fn style_circular_reference_returns_default() {
     let mut raw = HashMap::new();
     raw.insert(

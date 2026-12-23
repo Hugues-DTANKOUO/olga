@@ -39,7 +39,7 @@ default = ["xlsx", "pdf", "docx", "html", "compress"]
 xlsx = ["_ooxml"]
 pdf = ["dep:pdf_oxide"]
 docx = ["_ooxml"]
-html = ["dep:scraper", "dep:ego-tree"]
+html = ["dep:scraper", "dep:ego-tree", "dep:encoding_rs"]
 
 # PDF compression (`olga::compress`, `olga compress`). Independent of the
 # decoders: it rewrites documents, and needs none of them.
@@ -70,6 +70,7 @@ clap = { version = "4", features = ["derive"] }
 # ─── Format-specific deps (optional via [features] above) ───────
 pdf_oxide = { version = "0.3.78", optional = true }
 ego-tree = { version = "0.11", optional = true }
+encoding_rs = { version = "0.8", optional = true }
 scraper = { version = "0.29", optional = true }
 quick-xml = { version = "0.43", optional = true }
 zip = { version = "9.10", default-features = false, features = ["deflate"], optional = true }

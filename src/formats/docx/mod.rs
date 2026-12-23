@@ -15,9 +15,11 @@
 
 mod body;
 mod decode;
+mod namespaces;
 mod numbering;
 mod rels;
 mod styles;
+mod symbols;
 mod types;
 
 use crate::traits::{DecodeResult, FormatDecoder};
@@ -32,7 +34,6 @@ const DOCX_EXTENSIONS: &[&str] = &["docx", "docm"];
 pub(crate) const PATH_DOCUMENT_XML: &str = "word/document.xml";
 pub(crate) const PATH_STYLES_XML: &str = "word/styles.xml";
 pub(crate) const PATH_NUMBERING_XML: &str = "word/numbering.xml";
-pub(crate) const PATH_WORD_PREFIX: &str = "word/";
 
 /// DOCX format decoder.
 pub struct DocxDecoder;

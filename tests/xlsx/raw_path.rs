@@ -284,7 +284,7 @@ fn decode_sheet_hyperlink_emits_link_hint_on_raw_path() {
         .expect("Portal cell surfaces as a text primitive");
     assert!(portal.hints.iter().any(|hint| matches!(
         &hint.kind,
-        HintKind::Link { url } if url == "https://example.com/portal"
+        HintKind::Link { url, .. } if url == "https://example.com/portal"
     )));
 }
 

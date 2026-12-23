@@ -6,13 +6,22 @@
 //!
 //! Produces standard CommonMark with GFM table extensions.
 
+use std::borrow::Cow;
+use std::fmt::Write;
+
 use crate::model::{DocumentNode, NodeKind};
 use crate::structure::StructureResult;
+
+use super::tree_layout::{
+    code_lines, column_widths, ensure_blank_line, list_items, push_hanging, separate_list,
+    table_rows,
+};
 
 /// Render a [`StructureResult`] as Markdown.
 pub fn render(result: &StructureResult) -> String {
     let mut out = String::new();
     let mut current_page: u32 = 0;
+    let mut previous: Option<&DocumentNode> = None;
     for child in &result.root.children {
         let node_page = child.source_pages.start;
         if node_page > current_page {
@@ -24,7 +33,9 @@ pub fn render(result: &StructureResult) -> String {
             out.push('\n');
             current_page = node_page;
         }
-        render_node(child, &mut out, 0);
+        separate_list(previous, child, &mut out);
+        render_node(child, &mut out);
+        previous = Some(child);
         // Track the end of the node's page range.
         if child.source_pages.end > current_page + 1 {
             current_page = child.source_pages.end - 1;
@@ -40,17 +51,14 @@ pub fn render(result: &StructureResult) -> String {
     }
 }
 
-fn render_node(node: &DocumentNode, out: &mut String, depth: usize) {
+fn render_node(node: &DocumentNode, out: &mut String) {
     match &node.kind {
-        NodeKind::Document => {
+        NodeKind::Document | NodeKind::Section { .. } => {
+            let mut previous: Option<&DocumentNode> = None;
             for child in &node.children {
-                render_node(child, out, depth);
-            }
-        }
-
-        NodeKind::Section { .. } => {
-            for child in &node.children {
-                render_node(child, out, depth);
+                separate_list(previous, child, out);
+                render_node(child, out);
+                previous = Some(child);
             }
         }
 
@@ -59,48 +67,43 @@ fn render_node(node: &DocumentNode, out: &mut String, depth: usize) {
             let hashes = "#".repeat((*level).min(6) as usize);
             out.push_str(&hashes);
             out.push(' ');
-            out.push_str(text.trim());
+            let line: Vec<&str> = text.split_whitespace().collect();
+            out.push_str(&line.join(" "));
             out.push('\n');
             ensure_blank_line(out);
         }
 
         NodeKind::Paragraph { text } => {
             ensure_blank_line(out);
-            out.push_str(text.trim());
+            out.push_str(&escape_blocks(text.trim()));
             out.push('\n');
         }
 
         NodeKind::List { ordered } => {
-            ensure_blank_line(out);
-            let mut index = 1u32;
-            for child in &node.children {
-                if let NodeKind::ListItem { text } = &child.kind {
-                    let indent = "  ".repeat(depth);
-                    if *ordered {
-                        out.push_str(&indent);
-                        out.push_str(&format!("{}. ", index));
-                    } else {
-                        out.push_str(&indent);
-                        out.push_str("- ");
-                    }
-                    out.push_str(text.trim());
-                    out.push('\n');
-                    index += 1;
-                }
+            for (depth, number, text) in list_items(node) {
+                // Four columns nest under both `- ` and `10. `.
+                let indent = depth * 4;
+                let marker = if *ordered {
+                    format!("{number}. ")
+                } else {
+                    "- ".to_string()
+                };
+                out.extend(std::iter::repeat_n(' ', indent));
+                out.push_str(&marker);
+                push_hanging(out, &escape_blocks(text.trim()), indent + marker.len());
+                out.push('\n');
             }
         }
 
         NodeKind::ListItem { text } => {
-            let indent = "  ".repeat(depth);
-            out.push_str(&indent);
             out.push_str("- ");
-            out.push_str(text.trim());
+            push_hanging(out, &escape_blocks(text.trim()), 2);
             out.push('\n');
         }
 
-        NodeKind::Table { rows, cols } => {
+        NodeKind::Table { .. } => {
             ensure_blank_line(out);
-            render_table(node, *rows as usize, *cols as usize, out);
+            render_table(node, out);
             out.push('\n');
         }
 
@@ -108,19 +111,21 @@ fn render_node(node: &DocumentNode, out: &mut String, depth: usize) {
 
         NodeKind::CodeBlock { language, text } => {
             ensure_blank_line(out);
-            out.push_str("```");
+            let fence = code_fence(text);
+            out.push_str(&fence);
             if let Some(lang) = language {
                 out.push_str(lang);
             }
             out.push('\n');
-            out.push_str(text.trim());
+            out.push_str(code_lines(text));
             out.push('\n');
-            out.push_str("```\n");
+            out.push_str(&fence);
+            out.push('\n');
         }
 
         NodeKind::BlockQuote { text } => {
             ensure_blank_line(out);
-            for line in text.lines() {
+            for line in escape_blocks(text).lines() {
                 out.push_str("> ");
                 out.push_str(line);
                 out.push('\n');
@@ -141,9 +146,12 @@ fn render_node(node: &DocumentNode, out: &mut String, depth: usize) {
 
         NodeKind::Image { alt_text, .. } => {
             let alt = alt_text.as_deref().unwrap_or("image");
-            out.push_str("![");
-            out.push_str(alt);
-            out.push_str("]()\n");
+            // An empty description marks an image as decoration.
+            if !alt.is_empty() {
+                out.push_str("![");
+                out.push_str(alt);
+                out.push_str("]()\n");
+            }
         }
 
         NodeKind::AlignedLine { spans } => {
@@ -174,97 +182,80 @@ fn render_node(node: &DocumentNode, out: &mut String, depth: usize) {
 }
 
 /// Render a table as a GFM-style Markdown table.
-fn render_table(table_node: &DocumentNode, _rows: usize, cols: usize, out: &mut String) {
-    let mut grid: Vec<Vec<String>> = Vec::new();
+fn render_table(table: &DocumentNode, out: &mut String) {
+    let rows: Vec<Vec<String>> = table_rows(table)
+        .into_iter()
+        .map(|row| row.into_iter().map(escape_cell).collect())
+        .collect();
+    let widths = column_widths(&rows);
 
-    for row_node in &table_node.children {
-        match &row_node.kind {
-            NodeKind::TableRow => {
-                let mut row_cells: Vec<(u32, String)> = Vec::new();
-                for cell_node in &row_node.children {
-                    if let NodeKind::TableCell { col, text, .. } = &cell_node.kind {
-                        row_cells.push((*col, text.clone()));
-                    }
-                }
-                row_cells.sort_by_key(|(c, _)| *c);
-
-                let mut row = vec![String::new(); cols];
-                for (c, text) in row_cells {
-                    if (c as usize) < cols {
-                        row[c as usize] = text;
-                    }
-                }
-                grid.push(row);
-            }
-            NodeKind::TableCell { col, text, .. } => {
-                if grid.is_empty() {
-                    grid.push(vec![String::new(); cols]);
-                }
-                let last = grid.last_mut().expect("just ensured non-empty");
-                if (*col as usize) < cols {
-                    last[*col as usize] = text.clone();
-                }
-            }
-            _ => {}
+    for (index, row) in rows.iter().enumerate() {
+        for (cell, width) in row.iter().zip(&widths) {
+            // Writing to a String cannot fail.
+            let _ = write!(out, "| {cell:<width$} ");
         }
-    }
-
-    if grid.is_empty() {
-        return;
-    }
-
-    // Column widths (minimum 3 for the --- separator).
-    let mut widths = vec![0usize; cols];
-    for row in &grid {
-        for (i, cell) in row.iter().enumerate() {
-            if i < cols {
-                widths[i] = widths[i].max(cell.len());
+        out.push_str("|\n");
+        if index == 0 {
+            for width in &widths {
+                let _ = write!(out, "| {:-<width$} ", "");
             }
-        }
-    }
-    for w in &mut widths {
-        if *w < 3 {
-            *w = 3;
-        }
-    }
-
-    // GFM table: header row, separator, data rows.
-    for (i, row) in grid.iter().enumerate() {
-        out.push_str("| ");
-        for (j, cell) in row.iter().enumerate() {
-            if j > 0 {
-                out.push_str(" | ");
-            }
-            let w = widths.get(j).copied().unwrap_or(3);
-            out.push_str(&format!("{:<width$}", cell, width = w));
-        }
-        out.push_str(" |\n");
-
-        // GFM separator after the first row (header).
-        if i == 0 {
-            out.push_str("| ");
-            for (j, w) in widths.iter().enumerate() {
-                if j > 0 {
-                    out.push_str(" | ");
-                }
-                out.push_str(&"-".repeat(*w));
-            }
-            out.push_str(" |\n");
+            out.push_str("|\n");
         }
     }
 }
 
-fn ensure_blank_line(out: &mut String) {
-    if out.is_empty() {
-        return;
+/// A GFM cell is one line in which `|` ends the cell.
+fn escape_cell(text: &str) -> String {
+    text.trim().replace('|', "\\|").replace('\n', "<br>")
+}
+
+/// Escape the lines that Markdown would read as headings, quotes, fences or
+/// rules although the document has plain text there.
+fn escape_blocks(text: &str) -> Cow<'_, str> {
+    if !text.lines().any(is_block_syntax) {
+        return Cow::Borrowed(text);
     }
-    if !out.ends_with("\n\n") {
-        if out.ends_with('\n') {
-            out.push('\n');
+    let mut escaped = String::with_capacity(text.len() + 2);
+    for (index, line) in text.lines().enumerate() {
+        if index > 0 {
+            escaped.push('\n');
+        }
+        if is_block_syntax(line) {
+            let content = line.trim_start();
+            escaped.push_str(&line[..line.len() - content.len()]);
+            escaped.push('\\');
+            escaped.push_str(content);
         } else {
-            out.push_str("\n\n");
+            escaped.push_str(line);
         }
     }
+    Cow::Owned(escaped)
+}
+
+fn is_block_syntax(line: &str) -> bool {
+    let line = line.trim();
+    let after_hashes = line.trim_start_matches('#');
+    let hashes = line.len() - after_hashes.len();
+    let is_heading =
+        (1..=6).contains(&hashes) && (after_hashes.is_empty() || after_hashes.starts_with(' '));
+    let is_rule = ['-', '=', '*', '_']
+        .iter()
+        .any(|&mark| line.len() >= 3 && line.chars().all(|c| c == mark));
+    is_heading
+        || is_rule
+        || line.starts_with('>')
+        || line.starts_with("```")
+        || line.starts_with("~~~")
+}
+
+/// A fence longer than any run of backticks in the code.
+fn code_fence(text: &str) -> String {
+    let longest = text
+        .split(|c| c != '`')
+        .map(str::len)
+        .max()
+        .unwrap_or_default();
+    "`".repeat(longest.max(2) + 1)
 }
 
 #[cfg(test)]

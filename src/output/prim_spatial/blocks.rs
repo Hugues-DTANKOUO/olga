@@ -53,7 +53,8 @@ pub(super) struct Block {
     pub(super) heading_level: u8,
     pub(super) cell: Option<Cell>,
     pub(super) list_item: Option<ListItem>,
-    pub(super) link_url: Option<String>,
+    /// Links as a URL and the words it is set on, `None` for the whole text.
+    pub(super) links: Vec<(String, Option<String>)>,
     pub(super) story: BlockStory,
 }
 
@@ -83,7 +84,7 @@ pub(super) fn extract_blocks(prims: &[&Primitive]) -> Vec<Block> {
         let mut heading_level: u8 = 0;
         let mut position: Option<(u32, u32)> = None;
         let mut list_item: Option<ListItem> = None;
-        let mut link_url: Option<String> = None;
+        let mut links = Vec::new();
         // Default story is Body; a chrome hint upgrades it. If a primitive
         // carries several chrome hints we pick the most specific in
         // priority order (Footnote > Sidebar > Footer > Header). This order
@@ -111,7 +112,7 @@ pub(super) fn extract_blocks(prims: &[&Primitive]) -> Vec<Block> {
                         number: *number,
                     });
                 }
-                HintKind::Link { url } => link_url = Some(url.clone()),
+                HintKind::Link { url, text } => links.push((url.clone(), text.clone())),
                 HintKind::PageHeader if story == BlockStory::Body => {
                     story = BlockStory::Header;
                 }
@@ -139,7 +140,7 @@ pub(super) fn extract_blocks(prims: &[&Primitive]) -> Vec<Block> {
                 col,
             }),
             list_item,
-            link_url,
+            links,
             story,
         });
     }

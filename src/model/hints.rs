@@ -169,7 +169,15 @@ pub enum HintKind {
 
     // -- Inline --
     /// A hyperlink.
-    Link { url: String },
+    ///
+    /// `text` is the part of the primitive's text that carries the link, as
+    /// it appears there; `None` when the whole primitive does. A paragraph
+    /// with several links has one hint for each, in order.
+    Link {
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
     /// Expanded text carried by a source format (for example tagged PDF `/E`).
     ExpandedText { text: String },
     /// Emphasis (italic) — informational, also in PrimitiveKind::Text.is_italic.
@@ -234,7 +242,11 @@ impl fmt::Display for HintKind {
             Self::PageFooter => write!(f, "PgFtr"),
             Self::Footnote { id } => write!(f, "Fn({})", id),
             Self::Sidebar => write!(f, "Side"),
-            Self::Link { url } => write!(f, "Link({})", url),
+            Self::Link { url, text: None } => write!(f, "Link({url})"),
+            Self::Link {
+                url,
+                text: Some(text),
+            } => write!(f, "Link({text:?} -> {url})"),
             Self::ExpandedText { text } => write!(f, "Expand({})", text),
             Self::Emphasis => write!(f, "Em"),
             Self::Strong => write!(f, "Strong"),

@@ -1,12 +1,14 @@
 use std::collections::HashMap;
 use std::io::Cursor;
-use std::path::{Component, Path, PathBuf};
 
 use quick_xml::events::Event;
 use quick_xml::reader::Reader as XmlReader;
 
 use crate::error::{Warning, WarningKind};
 use crate::formats::package::{decode_xml, read_part};
+pub(in super::super) use crate::formats::package::{
+    rels_path as relationships_path_for_part, resolve_part_path as resolve_relationship_target,
+};
 use crate::formats::xml_utils::{attr_value, local_name};
 
 use super::super::SheetDescriptor;
@@ -143,39 +145,4 @@ pub(in super::super) fn read_zip_entry_optional(
 ) -> Option<Vec<u8>> {
     let part = read_part(archive, path);
     warn_if_unreadable(part, path, page, warnings)
-}
-
-pub(in super::super) fn resolve_relationship_target(base_path: &str, target: &str) -> String {
-    if target.starts_with('/') {
-        return target.trim_start_matches('/').to_string();
-    }
-
-    let joined = Path::new(base_path)
-        .parent()
-        .map(|parent| parent.join(target))
-        .unwrap_or_else(|| PathBuf::from(target));
-
-    let mut normalized = Vec::new();
-    for component in joined.components() {
-        match component {
-            Component::Normal(part) => normalized.push(part.to_string_lossy().to_string()),
-            Component::ParentDir => {
-                let _ = normalized.pop();
-            }
-            Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
-        }
-    }
-
-    normalized.join("/")
-}
-
-pub(in super::super) fn relationships_path_for_part(part_path: &str) -> String {
-    let path = Path::new(part_path);
-    let parent = path.parent().unwrap_or_else(|| Path::new(""));
-    let file_name = path.file_name().unwrap_or_default().to_string_lossy();
-    if parent.as_os_str().is_empty() {
-        format!("_rels/{}.rels", file_name)
-    } else {
-        format!("{}/_rels/{}.rels", parent.to_string_lossy(), file_name)
-    }
 }

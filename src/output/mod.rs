@@ -36,6 +36,7 @@ pub(crate) mod rules;
 pub mod spatial;
 pub(crate) mod table_grid;
 pub mod text_tree;
+mod tree_layout;
 
 /// Output format selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

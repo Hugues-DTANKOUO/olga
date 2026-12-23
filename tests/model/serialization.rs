@@ -131,6 +131,11 @@ fn serialize_roundtrip_hint_kinds() {
         HintKind::Sidebar,
         HintKind::Link {
             url: "https://example.com".to_string(),
+            text: None,
+        },
+        HintKind::Link {
+            url: "https://example.com".to_string(),
+            text: Some("the terms".to_string()),
         },
         HintKind::ExpandedText {
             text: "Portable Document Format".to_string(),

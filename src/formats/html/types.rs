@@ -1,7 +1,9 @@
-//! Internal types used during HTML DOM walking.
+//! Internal types shared by the HTML DOM walk.
 
 use std::collections::HashSet;
+use std::rc::Rc;
 
+use crate::error::{Warning, WarningKind};
 use crate::model::{TextDirection, ValueOrigin};
 
 /// Supported whitespace handling modes for the HTML rendered subset.
@@ -19,7 +21,7 @@ pub(crate) enum HtmlWhitespaceMode {
 /// Effective rendering context inherited during DOM traversal.
 #[derive(Debug, Clone)]
 pub(crate) struct HtmlRenderContext {
-    pub lang: Option<String>,
+    pub lang: Option<Rc<str>>,
     pub lang_origin: Option<ValueOrigin>,
     pub text_direction: TextDirection,
     pub text_direction_origin: ValueOrigin,
@@ -42,103 +44,25 @@ impl Default for HtmlRenderContext {
     }
 }
 
-/// Tracks the state of a table being parsed.
+/// Collects warnings, reporting each distinct limitation once per document.
 #[derive(Debug, Default)]
-pub(crate) struct TableContext {
-    /// Current row index (0-based).
-    pub row: u32,
-    /// Current column index (0-based), accounting for colspan/rowspan.
-    pub col: u32,
-    /// Whether the current row group should be treated as table headers.
-    pub current_group_is_header: bool,
-    /// Column occupancy grid: for each row, the set of columns already claimed
-    /// by rowspan from previous rows. Key = row index, Value = set of col indices.
-    pub occupied: std::collections::HashMap<u32, std::collections::HashSet<u32>>,
+pub(crate) struct Reporter {
+    pub warnings: Vec<Warning>,
+    seen: HashSet<String>,
 }
 
-impl TableContext {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Advance `self.col` to the next unoccupied column in the current row.
-    pub fn next_free_col(&mut self) {
-        let occupied = self.occupied.get(&self.row);
-        while occupied.is_some_and(|s| s.contains(&self.col)) {
-            self.col += 1;
+impl Reporter {
+    pub fn once(&mut self, kind: WarningKind, key: String, message: impl FnOnce() -> String) {
+        if self.seen.insert(key) {
+            self.push(kind, message());
         }
     }
 
-    /// Mark cells as occupied after processing a <td>/<th> with colspan/rowspan.
-    pub fn mark_occupied(&mut self, row: u32, col: u32, rowspan: u32, colspan: u32) {
-        for r in row..row + rowspan {
-            for c in col..col + colspan {
-                // Don't mark the current cell's own row — it's being processed now.
-                if r > row {
-                    self.occupied.entry(r).or_default().insert(c);
-                }
-            }
-        }
-    }
-}
-
-/// Tracks list nesting state.
-#[derive(Debug, Clone)]
-pub(crate) struct ListContext {
-    /// Nesting depth (0 = top-level list).
-    pub depth: u8,
-    /// Whether this list is ordered (<ol>) or unordered (<ul>).
-    pub ordered: bool,
-}
-
-/// Walking context passed through the recursive DOM traversal.
-#[derive(Debug)]
-pub(crate) struct WalkState {
-    /// Monotonically increasing source order counter.
-    pub source_order: u64,
-    /// Current synthetic Y position (incremented per block element).
-    pub y_position: f32,
-    /// The Y step between block elements (normalized coordinates).
-    pub y_step: f32,
-    /// Stack of active list contexts (for nested lists).
-    pub list_stack: Vec<ListContext>,
-    /// Stack of active table contexts (for nested tables).
-    pub table_stack: Vec<TableContext>,
-    /// Current DOM recursion depth (to prevent stack overflow).
-    pub dom_depth: u32,
-    /// Whether the DOM depth limit has already been reported.
-    pub depth_limit_hit: bool,
-    /// Deduplicates warnings for unsupported rendered-subset CSS features.
-    pub reported_render_limitations: HashSet<String>,
-    /// Deduplicates warnings for recovered structure that comes from heuristics
-    /// or CSS-driven fallbacks instead of native semantic markup.
-    pub reported_heuristic_inferences: HashSet<String>,
-}
-
-impl WalkState {
-    pub fn new() -> Self {
-        Self {
-            source_order: 0,
-            y_position: 0.0,
-            y_step: 0.02,
-            list_stack: Vec::new(),
-            table_stack: Vec::new(),
-            dom_depth: 0,
-            depth_limit_hit: false,
-            reported_render_limitations: HashSet::new(),
-            reported_heuristic_inferences: HashSet::new(),
-        }
-    }
-
-    pub fn next_order(&mut self) -> u64 {
-        let order = self.source_order;
-        self.source_order += 1;
-        order
-    }
-
-    pub fn advance_y(&mut self) -> f32 {
-        let y = self.y_position;
-        self.y_position += self.y_step;
-        y
+    pub fn push(&mut self, kind: WarningKind, message: String) {
+        self.warnings.push(Warning {
+            kind,
+            message,
+            page: Some(0),
+        });
     }
 }

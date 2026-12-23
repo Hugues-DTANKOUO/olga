@@ -251,6 +251,6 @@ fn tagged_context_extracts_link_hint_from_link_attributes() {
 
     assert!(metadata.hints.iter().any(|hint| matches!(
         &hint.kind,
-        HintKind::Link { url } if url == "https://example.com"
+        HintKind::Link { url, .. } if url == "https://example.com"
     )));
 }

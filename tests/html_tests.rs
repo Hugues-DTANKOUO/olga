@@ -5,6 +5,8 @@
 
 mod support;
 
+#[path = "html/content.rs"]
+mod content;
 #[path = "html/fallbacks.rs"]
 mod fallbacks;
 #[path = "html/foundation.rs"]

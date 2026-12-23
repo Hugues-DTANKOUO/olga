@@ -248,3 +248,20 @@ fn list_items_get_prefixed() {
     assert!(result.contains("- First item"), "got: {}", result);
     assert!(result.contains("- Second item"), "got: {}", result);
 }
+
+#[test]
+fn links_are_set_on_their_own_words() {
+    let mut paragraph = text_prim("See the terms and the terms.", 0, 0);
+    for url in ["https://a.org", "https://b.org"] {
+        paragraph
+            .hints
+            .push(SemanticHint::from_format(HintKind::Link {
+                url: url.to_string(),
+                text: Some("the terms".to_string()),
+            }));
+    }
+    assert_eq!(
+        render_markdown(&[paragraph]).trim(),
+        "See [the terms](https://a.org) and [the terms](https://b.org)."
+    );
+}

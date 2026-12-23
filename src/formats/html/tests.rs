@@ -267,7 +267,7 @@ fn decode_link() {
     assert_eq!(result.primitives.len(), 1);
     assert!(result.primitives[0].hints.iter().any(|h| matches!(
         &h.kind,
-        HintKind::Link { url } if url == "https://example.com"
+        HintKind::Link { url, .. } if url == "https://example.com"
     )));
 }
 

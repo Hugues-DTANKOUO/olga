@@ -66,26 +66,6 @@ fn decode_deeply_nested_divs_no_stack_overflow() {
 }
 
 #[test]
-fn decode_extreme_nesting_truncated_no_crash() {
-    let mut html = String::from("<html><body>");
-    for _ in 0..500 {
-        html.push_str("<div>");
-    }
-    html.push_str("<p>TooDeep</p>");
-    for _ in 0..500 {
-        html.push_str("</div>");
-    }
-    html.push_str("</body></html>");
-    let result = decode_html(&html);
-    assert!(
-        result
-            .warnings
-            .iter()
-            .any(|w| w.kind == olga::error::WarningKind::TruncatedContent)
-    );
-}
-
-#[test]
 fn decode_unicode_nfc_normalization() {
     let html = "<html><body><p>caf\u{0065}\u{0301}</p></body></html>";
     let result = decode_html(html);

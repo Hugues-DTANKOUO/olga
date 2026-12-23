@@ -1,39 +1,54 @@
-use std::collections::BTreeMap;
-use std::io::Cursor;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::error::{Warning, WarningKind};
+use crate::formats::package::{Package, rels_path, resolve_part_path};
 
+use super::super::PATH_DOCUMENT_XML;
 use super::super::body::parse_body_xml;
-use super::super::rels::{collect_media, parse_rels, read_zip_entry};
+use super::super::numbering::Numbering;
+use super::super::rels::{MediaCache, parse_rels, read_zip_entry};
 use super::super::types::{
-    DocxPackageIssueCounts, NumberingLevel, PartContext, RelType, Relationship, ResolvedStyle,
+    DocxPackageIssueCounts, PartContext, RelType, Relationship, ResolvedStyle,
 };
-use super::super::{PATH_DOCUMENT_XML, PATH_WORD_PREFIX};
 use super::PATH_DOCUMENT2_XML;
 
-const PATH_DOC_RELS: &str = "word/_rels/document.xml.rels";
-const PATH_DOC2_RELS: &str = "word/_rels/document2.xml.rels";
-const PATH_WORD_RELS_PREFIX: &str = "word/_rels/";
-const PATH_RELS_SUFFIX: &str = ".rels";
-
-pub(super) fn resolve_document_path(
-    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
-) -> Option<&'static str> {
-    if archive.by_name(PATH_DOCUMENT_XML).is_ok() {
-        Some(PATH_DOCUMENT_XML)
-    } else if archive.by_name(PATH_DOCUMENT2_XML).is_ok() {
-        Some(PATH_DOCUMENT2_XML)
-    } else {
-        None
+/// Path of the main document part.
+///
+/// The usual names come first, so that a damaged `_rels/.rels` does not cost
+/// the document; any other name is only known from there.
+pub(super) fn resolve_document_path(archive: &mut Package<'_>) -> Option<String> {
+    for path in [PATH_DOCUMENT_XML, PATH_DOCUMENT2_XML] {
+        if archive.index_for_name(path).is_some() {
+            return Some(path.to_string());
+        }
     }
+    let rels = parse_rels(
+        archive,
+        "_rels/.rels",
+        &mut Vec::new(),
+        false,
+        &mut DocxPackageIssueCounts::default(),
+    );
+    rels.values()
+        .filter(|rel| rel.rel_type == RelType::MainDocument)
+        .map(|rel| resolve_part_path("", &rel.target))
+        .find(|path| path.ends_with(".xml") && archive.index_for_name(path).is_some())
 }
 
-pub(super) fn rels_path_for_document(doc_path: &str) -> &'static str {
-    match doc_path {
-        PATH_DOCUMENT_XML => PATH_DOC_RELS,
-        PATH_DOCUMENT2_XML => PATH_DOC2_RELS,
-        _ => PATH_DOC_RELS,
-    }
+/// Path of the part of this type the document refers to, or `default`.
+pub(super) fn related_part_path(
+    doc_path: &str,
+    doc_rels: &HashMap<String, Relationship>,
+    rel_type: RelType,
+    default: &str,
+) -> String {
+    doc_rels
+        .values()
+        .find(|rel| rel.rel_type == rel_type && !rel.is_external)
+        .map_or_else(
+            || default.to_string(),
+            |rel| resolve_part_path(doc_path, &rel.target),
+        )
 }
 
 fn secondary_part_label(part_ctx: PartContext) -> &'static str {
@@ -155,12 +170,15 @@ fn secondary_rel_order(rel_type: &RelType) -> u8 {
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn process_secondary_parts(
-    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
-    doc_rels: &std::collections::HashMap<String, Relationship>,
-    styles: &std::collections::HashMap<String, ResolvedStyle>,
-    numbering: &std::collections::HashMap<(String, u8), NumberingLevel>,
+    archive: &mut Package<'_>,
+    doc_path: &str,
+    doc_rels: &HashMap<String, Relationship>,
+    styles: &HashMap<String, ResolvedStyle>,
+    numbering: &Numbering,
+    media_cache: &mut MediaCache,
     primitives: &mut Vec<crate::model::Primitive>,
     source_order: &mut u64,
+    next_table_id: &mut u32,
     warnings: &mut Vec<Warning>,
     package_issue_counts: &mut DocxPackageIssueCounts,
 ) {
@@ -216,19 +234,22 @@ pub(super) fn process_secondary_parts(
             _ => continue,
         };
 
-        let path = format!("{}{}", PATH_WORD_PREFIX, rel.target);
-        let rels_path = format!(
-            "{}{}{}",
-            PATH_WORD_RELS_PREFIX, rel.target, PATH_RELS_SUFFIX
+        let path = resolve_part_path(doc_path, &rel.target);
+        let part_rels = parse_rels(
+            archive,
+            &rels_path(&path),
+            warnings,
+            false,
+            package_issue_counts,
         );
-        let part_rels = parse_rels(archive, &rels_path, warnings, false, package_issue_counts);
-        let part_media = collect_media(archive, &part_rels, warnings, package_issue_counts);
+        let part_media =
+            media_cache.collect(archive, &path, &part_rels, warnings, package_issue_counts);
 
         match read_zip_entry(archive, &path) {
             Ok(xml) => {
                 let mut part_y = secondary_part_y;
                 let mut part_page = last_body_page;
-                if parse_body_xml(
+                let outcome = parse_body_xml(
                     &xml,
                     styles,
                     numbering,
@@ -238,9 +259,11 @@ pub(super) fn process_secondary_parts(
                     source_order,
                     &mut part_page,
                     &mut part_y,
+                    next_table_id,
                     warnings,
                     part_ctx,
-                ) {
+                );
+                if outcome.is_malformed {
                     package_issue_counts.malformed_secondary_story_xml_parts += 1;
                 }
                 // Stack the next secondary part past the one we just emitted

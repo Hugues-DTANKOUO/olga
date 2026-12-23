@@ -1538,6 +1538,7 @@ dependencies = [
  "clap",
  "criterion",
  "ego-tree",
+ "encoding_rs",
  "env_logger",
  "hayro",
  "log",

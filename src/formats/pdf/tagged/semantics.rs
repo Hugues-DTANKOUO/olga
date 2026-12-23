@@ -131,7 +131,7 @@ pub(super) fn link_hint_for(elem: &StructElem) -> Option<SemanticHint> {
     }
 
     extract_link_target_from_attributes(&elem.attributes)
-        .map(|url| SemanticHint::from_format(HintKind::Link { url }))
+        .map(|url| SemanticHint::from_format(HintKind::Link { url, text: None }))
 }
 
 pub(super) fn image_alt_text_for(elem: &StructElem) -> Option<String> {

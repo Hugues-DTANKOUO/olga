@@ -240,6 +240,7 @@ impl<S: PrimitiveSink> Emitter<'_, S> {
         if let Some(target) = self.ctx.hyperlink_for_cell(row, col) {
             hints.push(SemanticHint::from_format(HintKind::Link {
                 url: target.to_string(),
+                text: None,
             }));
         }
 

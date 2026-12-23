@@ -125,11 +125,28 @@ pub(super) fn format_inline_markdown(block: &Block) -> String {
         (false, true) => "*",
         (false, false) => "",
     };
-    let text = format!("{marker}{}{marker}", block.text);
-    match &block.link_url {
-        Some(url) => format!("[{text}]({url})"),
+    let text = format!("{marker}{}{marker}", inline_links(block));
+    match block.links.iter().find(|(_, anchor)| anchor.is_none()) {
+        Some((url, _)) => format!("[{text}]({url})"),
         None => text,
     }
+}
+
+/// The text with the links set on parts of it, which come in reading order.
+fn inline_links(block: &Block) -> String {
+    let mut out = String::with_capacity(block.text.len());
+    let mut rest = block.text.as_str();
+    for (url, anchor) in &block.links {
+        if let Some(anchor) = anchor.as_deref()
+            && let Some((before, after)) = rest.split_once(anchor)
+        {
+            out.push_str(before);
+            out.push_str(&format!("[{anchor}]({url})"));
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// `true` when the text brings its own bullet or number ("- ", "1. ", "12) ").

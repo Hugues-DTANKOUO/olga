@@ -15,17 +15,6 @@ pub fn local_name(name: QName<'_>) -> &str {
     name.local_name().into_inner()
 }
 
-/// Check if a tag name is in the `w:` (wordprocessingml) namespace.
-/// Tags without a namespace prefix are also treated as `w:`.
-pub fn is_w_element(full: &str) -> bool {
-    full.starts_with("w:") || !full.contains(':')
-}
-
-/// Check if a tag name is in the `mc:` (markup compatibility) namespace.
-pub fn is_mc_element(full: &str) -> bool {
-    full.starts_with("mc:")
-}
-
 /// Extract attribute value as a String with XML entities decoded.
 ///
 /// In XML the five predefined entities (`&amp;`, `&lt;`, `&gt;`, `&apos;`,
@@ -90,6 +79,14 @@ fn unescape_xml_entities(input: &str) -> String {
         i += ch.len_utf8();
     }
     out
+}
+
+/// Value of the attribute with this local name, entities decoded.
+pub fn attr(e: &quick_xml::events::BytesStart<'_>, name: &str) -> Option<String> {
+    e.attributes()
+        .flatten()
+        .find(|attr| local_name(attr.key) == name)
+        .map(|attr| attr_value(&attr))
 }
 
 /// Parse a boolean attribute. In OOXML, `<w:b/>` means true.

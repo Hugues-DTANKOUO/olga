@@ -1,8 +1,8 @@
 //! HTML format decoder.
 //!
 //! Parses HTML documents via `scraper` (wrapping html5ever, WHATWG-compliant) by:
-//! 1. Parsing the full HTML into a DOM tree
-//! 2. Walking the DOM depth-first
+//! 1. Decoding the bytes as a browser would and parsing them into a DOM tree
+//! 2. Walking the DOM in document order
 //! 3. Mapping semantic elements to Primitives with SemanticHints
 //! 4. Skipping non-content elements (script, style, nav, etc.)
 //!
@@ -14,16 +14,18 @@
 //! `display:*` or generic container fallbacks instead of native semantic HTML
 //! or ARIA, it emits explicit heuristic warnings.
 
+mod encoding;
 mod render;
 mod structure;
 mod text;
 mod types;
 mod walker;
 
-use crate::error::{IdpError, IdpResult};
+use crate::error::IdpResult;
 use crate::model::*;
 use crate::traits::{DecodeResult, FormatDecoder};
 
+use encoding::decode_html_bytes;
 use walker::walk_dom;
 
 const HTML_EXTENSIONS: &[&str] = &["html", "htm", "xhtml"];
@@ -75,76 +77,46 @@ impl FormatDecoder for HtmlDecoder {
     }
 
     fn metadata(&self, data: &[u8]) -> IdpResult<DocumentMetadata> {
-        let html_str = std::str::from_utf8(data)
-            .map_err(|e| IdpError::UnsupportedFormat(format!("Invalid UTF-8 in HTML: {e}")))?;
-
-        let document = scraper::Html::parse_document(html_str);
-
-        // Extract <title> if present.
-        let title_selector = scraper::Selector::parse("title").ok();
-        let title = title_selector.and_then(|sel| {
-            document
-                .select(&sel)
-                .next()
-                .map(|el| el.text().collect::<String>().trim().to_string())
-                .filter(|t| !t.is_empty())
-        });
-
-        Ok(DocumentMetadata {
-            format: DocumentFormat::Html,
-            page_count: 1,
-            page_count_provenance: PaginationProvenance::synthetic(
-                PaginationBasis::SingleLogicalPage,
-            ),
-            page_dimensions: vec![],
-            encrypted: false,
-            text_extraction_allowed: true,
-            file_size: data.len() as u64,
-            title,
-        })
+        let html = decode_html_bytes(data, &mut Vec::new());
+        let document = scraper::Html::parse_document(&html);
+        Ok(document_metadata(&document, data.len()))
     }
 
     fn decode(&self, data: Vec<u8>) -> IdpResult<DecodeResult> {
-        let html_str = std::str::from_utf8(&data)
-            .map_err(|e| IdpError::UnsupportedFormat(format!("Invalid UTF-8 in HTML: {e}")))?;
-
-        let document = scraper::Html::parse_document(html_str);
         let mut primitives = Vec::new();
         let mut warnings = Vec::new();
 
+        let html = decode_html_bytes(&data, &mut warnings);
+        let document = scraper::Html::parse_document(&html);
         walk_dom(&document, &mut primitives, &mut warnings);
-
-        // Extract <title> if present.
-        let title_selector = scraper::Selector::parse("title").ok();
-        let title = title_selector.and_then(|sel| {
-            document
-                .select(&sel)
-                .next()
-                .map(|el| el.text().collect::<String>().trim().to_string())
-                .filter(|t| !t.is_empty())
-        });
-
-        let metadata = DocumentMetadata {
-            format: DocumentFormat::Html,
-            page_count: 1,
-            page_count_provenance: PaginationProvenance::synthetic(
-                PaginationBasis::SingleLogicalPage,
-            ),
-            page_dimensions: vec![],
-            encrypted: false,
-            text_extraction_allowed: true,
-            file_size: data.len() as u64,
-            title,
-        };
 
         let images = mirror_images_from_primitives(&primitives);
 
         Ok(DecodeResult {
-            metadata,
+            metadata: document_metadata(&document, data.len()),
             primitives,
             warnings,
             images,
         })
+    }
+}
+
+fn document_metadata(document: &scraper::Html, file_size: usize) -> DocumentMetadata {
+    let title = scraper::Selector::parse("title")
+        .ok()
+        .and_then(|selector| document.select(&selector).next())
+        .map(|title| title.text().collect::<String>().trim().to_string())
+        .filter(|title| !title.is_empty());
+
+    DocumentMetadata {
+        format: DocumentFormat::Html,
+        page_count: 1,
+        page_count_provenance: PaginationProvenance::synthetic(PaginationBasis::SingleLogicalPage),
+        page_dimensions: vec![],
+        encrypted: false,
+        text_extraction_allowed: true,
+        file_size: file_size as u64,
+        title,
     }
 }
 

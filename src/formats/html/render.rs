@@ -1,17 +1,45 @@
-use scraper::ElementRef;
+use scraper::node::Element;
 
-use crate::error::{Warning, WarningKind};
+use crate::error::WarningKind;
 use crate::model::{TextDirection, ValueOrigin};
 
-use super::types::{HtmlRenderContext, HtmlWhitespaceMode, WalkState};
+use super::types::{HtmlRenderContext, HtmlWhitespaceMode, Reporter};
+
+/// The global attributes the walk looks at on every element, read in one pass.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct GlobalAttrs<'a> {
+    pub hidden: bool,
+    pub style: Option<&'a str>,
+    pub lang: Option<&'a str>,
+    pub dir: Option<&'a str>,
+    pub role: Option<&'a str>,
+}
+
+impl<'a> GlobalAttrs<'a> {
+    pub fn of(element: &'a Element) -> Self {
+        let mut attrs = Self::default();
+        for (name, value) in element.attrs() {
+            match name {
+                "hidden" => attrs.hidden = true,
+                "style" => attrs.style = Some(value),
+                "lang" => attrs.lang = Some(value),
+                "xml:lang" if attrs.lang.is_none() => attrs.lang = Some(value),
+                "dir" => attrs.dir = Some(value),
+                "role" => attrs.role = Some(value),
+                _ => {}
+            }
+        }
+        attrs
+    }
+}
 
 pub(crate) fn derive_render_context(
-    element: ElementRef,
+    tag: &str,
+    attrs: &GlobalAttrs,
     parent: &HtmlRenderContext,
-    state: &mut WalkState,
-    warnings: &mut Vec<Warning>,
+    report: &mut Reporter,
 ) -> Option<HtmlRenderContext> {
-    if is_hidden_element(element) {
+    if is_hidden(attrs) {
         return None;
     }
 
@@ -21,21 +49,22 @@ pub(crate) fn derive_render_context(
         text_direction: parent.text_direction,
         text_direction_origin: inherited_direction_origin(parent),
         auto_direction: parent.auto_direction,
-        whitespace_mode: derive_whitespace_mode(element, parent.whitespace_mode),
-        list_ordered_hint: parent.list_ordered_hint,
+        whitespace_mode: derive_whitespace_mode(tag, attrs.style, parent.whitespace_mode),
+        // Browsers give every native list its own marker style, so an
+        // inherited one stops there.
+        list_ordered_hint: match tag {
+            "ul" | "ol" | "menu" | "dir" => None,
+            _ => parent.list_ordered_hint,
+        },
     };
 
-    if let Some(lang) = element
-        .value()
-        .attr("lang")
-        .filter(|lang| !lang.trim().is_empty())
-    {
-        context.lang = Some(lang.trim().to_string());
+    if let Some(lang) = attrs.lang.map(str::trim).filter(|lang| !lang.is_empty()) {
+        context.lang = Some(lang.into());
         context.lang_origin = Some(ValueOrigin::Observed);
     }
 
     let mut saw_direction_override = false;
-    if let Some(dir) = element.value().attr("dir") {
+    if let Some(dir) = attrs.dir {
         match dir.trim().to_ascii_lowercase().as_str() {
             "rtl" => {
                 context.text_direction = TextDirection::RightToLeft;
@@ -55,8 +84,7 @@ pub(crate) fn derive_render_context(
                 saw_direction_override = true;
             }
             other => report_render_limitation(
-                state,
-                warnings,
+                report,
                 format!("dir:{other}"),
                 format!(
                     "HTML dir='{}' is not supported by the rendered subset and was ignored",
@@ -66,132 +94,121 @@ pub(crate) fn derive_render_context(
         }
     }
 
-    for_each_style_declaration(
-        element.value().attr("style"),
-        |property, value| match property {
-            "direction" => match value {
-                "rtl" => {
-                    context.text_direction = TextDirection::RightToLeft;
-                    context.text_direction_origin = ValueOrigin::Observed;
-                    context.auto_direction = false;
-                    saw_direction_override = true;
-                }
-                "ltr" => {
-                    context.text_direction = TextDirection::LeftToRight;
-                    context.text_direction_origin = ValueOrigin::Observed;
-                    context.auto_direction = false;
-                    saw_direction_override = true;
-                }
-                other => report_render_limitation(
-                    state,
-                    warnings,
-                    format!("direction:{other}"),
-                    format!(
-                        "HTML CSS direction:{} is outside the supported rendered subset and was ignored",
-                        other
-                    ),
+    for_each_style_declaration(attrs.style, |property, value| match property {
+        "direction" => match value {
+            "rtl" => {
+                context.text_direction = TextDirection::RightToLeft;
+                context.text_direction_origin = ValueOrigin::Observed;
+                context.auto_direction = false;
+                saw_direction_override = true;
+            }
+            "ltr" => {
+                context.text_direction = TextDirection::LeftToRight;
+                context.text_direction_origin = ValueOrigin::Observed;
+                context.auto_direction = false;
+                saw_direction_override = true;
+            }
+            other => report_render_limitation(
+                report,
+                format!("direction:{other}"),
+                format!(
+                    "HTML CSS direction:{} is outside the supported rendered subset and was ignored",
+                    other
                 ),
-            },
-            "writing-mode" => match value {
-                "vertical-rl" | "vertical-lr" | "tb" | "tb-rl" => {
-                    context.text_direction = TextDirection::TopToBottom;
-                    context.text_direction_origin = ValueOrigin::Observed;
-                    context.auto_direction = false;
-                    saw_direction_override = true;
-                }
-                "horizontal-tb" => {
-                    context.text_direction = TextDirection::LeftToRight;
-                    context.text_direction_origin = ValueOrigin::Observed;
-                    context.auto_direction = false;
-                    saw_direction_override = true;
-                }
-                "sideways-rl" | "sideways-lr" => report_render_limitation(
-                    state,
-                    warnings,
-                    format!("writing-mode:{value}"),
-                    format!(
-                        "HTML CSS writing-mode:{} is not supported by the rendered subset and was ignored",
-                        value
-                    ),
+            ),
+        },
+        "writing-mode" => match value {
+            "vertical-rl" | "vertical-lr" | "tb" | "tb-rl" => {
+                context.text_direction = TextDirection::TopToBottom;
+                context.text_direction_origin = ValueOrigin::Observed;
+                context.auto_direction = false;
+                saw_direction_override = true;
+            }
+            "horizontal-tb" => {
+                context.text_direction = TextDirection::LeftToRight;
+                context.text_direction_origin = ValueOrigin::Observed;
+                context.auto_direction = false;
+                saw_direction_override = true;
+            }
+            "sideways-rl" | "sideways-lr" => report_render_limitation(
+                report,
+                format!("writing-mode:{value}"),
+                format!(
+                    "HTML CSS writing-mode:{} is not supported by the rendered subset and was ignored",
+                    value
                 ),
-                _ => {}
-            },
-            "display"
-                if matches!(
-                    value,
-                    "flex" | "inline-flex" | "grid" | "inline-grid" | "contents"
-                ) =>
-            {
-                report_render_limitation(
-                    state,
-                    warnings,
-                    format!("display:{value}"),
-                    format!(
-                        "HTML CSS display:{} is outside the supported rendered subset; content order is preserved but layout is not",
-                        value
-                    ),
-                );
-            }
-            "position" if value != "static" => {
-                report_render_limitation(
-                    state,
-                    warnings,
-                    format!("position:{value}"),
-                    format!(
-                        "HTML CSS position:{} is outside the supported rendered subset; geometry remains DOM-flow synthetic",
-                        value
-                    ),
-                );
-            }
-            "float" if value != "none" => {
-                report_render_limitation(
-                    state,
-                    warnings,
-                    format!("float:{value}"),
-                    format!(
-                        "HTML CSS float:{} is outside the supported rendered subset; geometry remains DOM-flow synthetic",
-                        value
-                    ),
-                );
-            }
-            "transform" if value != "none" => {
-                report_render_limitation(
-                    state,
-                    warnings,
+            ),
+            _ => {}
+        },
+        "display"
+            if matches!(
+                value,
+                "flex" | "inline-flex" | "grid" | "inline-grid" | "contents"
+            ) =>
+        {
+            report_render_limitation(
+                report,
+                format!("display:{value}"),
+                format!(
+                    "HTML CSS display:{} is outside the supported rendered subset; content order is preserved but layout is not",
+                    value
+                ),
+            );
+        }
+        "position" if value != "static" => {
+            report_render_limitation(
+                report,
+                format!("position:{value}"),
+                format!(
+                    "HTML CSS position:{} is outside the supported rendered subset; geometry remains DOM-flow synthetic",
+                    value
+                ),
+            );
+        }
+        "float" if value != "none" => {
+            report_render_limitation(
+                report,
+                format!("float:{value}"),
+                format!(
+                    "HTML CSS float:{} is outside the supported rendered subset; geometry remains DOM-flow synthetic",
+                    value
+                ),
+            );
+        }
+        "transform" if value != "none" => {
+            report_render_limitation(
+                report,
                     format!("transform:{value}"),
                     "HTML CSS transform is outside the supported rendered subset; geometry remains DOM-flow synthetic"
                         .to_string(),
                 );
-            }
-            "column-count" | "column-width" | "columns" => {
+        }
+        "column-count" | "column-width" | "columns" => {
+            report_render_limitation(
+                report,
+                format!("{property}:{value}"),
+                format!(
+                    "HTML multicolumn CSS ({}) is outside the supported rendered subset; content order is preserved but layout is not",
+                    property
+                ),
+            );
+        }
+        "list-style-type" => {
+            if let Some(ordered) = classify_list_style_type(value) {
+                context.list_ordered_hint = Some(ordered);
+            } else {
                 report_render_limitation(
-                    state,
-                    warnings,
-                    format!("{property}:{value}"),
+                    report,
+                    format!("list-style-type:{value}"),
                     format!(
-                        "HTML multicolumn CSS ({}) is outside the supported rendered subset; content order is preserved but layout is not",
-                        property
+                        "HTML CSS list-style-type:{} is outside the supported rendered subset and was ignored for list ordering",
+                        value
                     ),
                 );
             }
-            "list-style-type" => {
-                if let Some(ordered) = classify_list_style_type(value) {
-                    context.list_ordered_hint = Some(ordered);
-                } else {
-                    report_render_limitation(
-                        state,
-                        warnings,
-                        format!("list-style-type:{value}"),
-                        format!(
-                            "HTML CSS list-style-type:{} is outside the supported rendered subset and was ignored for list ordering",
-                            value
-                        ),
-                    );
-                }
-            }
-            _ => {}
-        },
-    );
+        }
+        _ => {}
+    });
 
     if !saw_direction_override
         && context.auto_direction
@@ -204,15 +221,15 @@ pub(crate) fn derive_render_context(
 }
 
 pub(crate) fn derive_whitespace_mode(
-    element: ElementRef,
+    tag: &str,
+    style: Option<&str>,
     inherited: HtmlWhitespaceMode,
 ) -> HtmlWhitespaceMode {
-    if element.value().name() == "pre" {
-        return HtmlWhitespaceMode::Preserve;
-    }
-
-    let mut mode = inherited;
-    for_each_style_declaration(element.value().attr("style"), |property, value| {
+    let mut mode = match tag {
+        "pre" | "listing" | "xmp" | "plaintext" => HtmlWhitespaceMode::Preserve,
+        _ => inherited,
+    };
+    for_each_style_declaration(style, |property, value| {
         if property == "white-space" {
             mode = match value {
                 "pre" | "pre-wrap" | "break-spaces" => HtmlWhitespaceMode::Preserve,
@@ -225,34 +242,8 @@ pub(crate) fn derive_whitespace_mode(
     mode
 }
 
-pub(crate) fn report_render_limitation(
-    state: &mut WalkState,
-    warnings: &mut Vec<Warning>,
-    key: String,
-    message: String,
-) {
-    if state.reported_render_limitations.insert(key) {
-        warnings.push(Warning {
-            kind: WarningKind::UnsupportedElement,
-            message,
-            page: Some(0),
-        });
-    }
-}
-
-pub(crate) fn report_heuristic_inference(
-    state: &mut WalkState,
-    warnings: &mut Vec<Warning>,
-    key: String,
-    message: String,
-) {
-    if state.reported_heuristic_inferences.insert(key) {
-        warnings.push(Warning {
-            kind: WarningKind::HeuristicInference,
-            message,
-            page: Some(0),
-        });
-    }
+pub(crate) fn report_render_limitation(report: &mut Reporter, key: String, message: String) {
+    report.once(WarningKind::UnsupportedElement, key, || message);
 }
 
 /// Decide whether an element is visually hidden and should be skipped.
@@ -284,39 +275,55 @@ pub(crate) fn report_heuristic_inference(
 /// detected because we don't evaluate stylesheets; authors relying on CSS
 /// class hiding must additionally set the `hidden` attribute or an inline
 /// style to guarantee extraction behaviour. This matches pandoc / Tika.
-pub(crate) fn is_hidden_element(element: ElementRef) -> bool {
-    if element.value().attr("hidden").is_some() {
+pub(crate) fn is_hidden(attrs: &GlobalAttrs) -> bool {
+    if attrs.hidden {
         return true;
     }
 
-    let mut hidden = false;
-    for_each_style_declaration(
-        element.value().attr("style"),
-        |property, value| match property {
-            "display" if value == "none" => hidden = true,
-            "visibility" if matches!(value, "hidden" | "collapse") => hidden = true,
-            "content-visibility" if value == "hidden" => hidden = true,
-            _ => {}
-        },
-    );
-    hidden
+    let mut not_displayed = false;
+    let mut invisible = false;
+    let mut content_hidden = false;
+    for_each_style_declaration(attrs.style, |property, value| match property {
+        "display" => not_displayed = value == "none",
+        "visibility" => invisible = matches!(value, "hidden" | "collapse"),
+        "content-visibility" => content_hidden = value == "hidden",
+        _ => {}
+    });
+    not_displayed || invisible || content_hidden
 }
 
+/// Visit the declarations of a `style` attribute, lowercased, in the order in
+/// which they take effect: `!important` ones last.
 pub(crate) fn for_each_style_declaration(style: Option<&str>, mut f: impl FnMut(&str, &str)) {
     let Some(style) = style else {
         return;
     };
 
+    let mut important = Vec::new();
     for declaration in style.split(';') {
         let Some((property, value)) = declaration.split_once(':') else {
             continue;
         };
         let property = property.trim().to_ascii_lowercase();
-        let value = value.trim().to_ascii_lowercase();
+        let mut value = value.trim().to_ascii_lowercase();
+        let normal_len = value
+            .strip_suffix("important")
+            .and_then(|rest| rest.trim_end().strip_suffix('!'))
+            .map(|rest| rest.trim_end().len());
+        if let Some(len) = normal_len {
+            value.truncate(len);
+        }
         if property.is_empty() || value.is_empty() {
             continue;
         }
-        f(property.as_str(), value.as_str());
+        if normal_len.is_some() {
+            important.push((property, value));
+        } else {
+            f(&property, &value);
+        }
+    }
+    for (property, value) in &important {
+        f(property, value);
     }
 }
 
