@@ -38,13 +38,13 @@ use crate::error::{Warning, WarningKind};
 use crate::pipeline::PrimitiveSink;
 
 use self::blocks::{Block, BlockKind, CellSpan, emit_blocks};
-use self::tables::TableGrid;
+use self::tables::{TableGrid, parse_html_integer};
 use super::render::{GlobalAttrs, derive_render_context};
 use super::structure::{
     ElementKind, ItemRole, StructureRole, TextRole, aria_structure_role, display_structure_role,
     is_bottom_caption, is_presentational, is_skipped, native_kind,
 };
-use super::text::{ActiveLink, CollectedText, TextCollector};
+use super::text::{ActiveLink, CollectedText, TextCollector, TextLink};
 use super::types::{HtmlRenderContext, HtmlWhitespaceMode, Reporter};
 
 /// Sections become nested nodes that later stages walk recursively. Deeper
@@ -154,6 +154,10 @@ struct ListLevel {
     ordered: bool,
     /// Terms and their details take two levels.
     is_definition: bool,
+    /// The outermost list this one is nested in, or itself.
+    group: u32,
+    next_number: i32,
+    step: i32,
 }
 
 #[derive(Default)]
@@ -180,6 +184,7 @@ struct Walker {
     list_images: Vec<Block>,
     next_link: u32,
     next_table: u32,
+    next_list: u32,
     section_depth: u32,
     report: Reporter,
 }
@@ -205,6 +210,7 @@ impl Walker {
             list_images: Vec::new(),
             next_link: 0,
             next_table: 1,
+            next_list: 0,
             section_depth: 0,
             report: Reporter::default(),
         }
@@ -328,15 +334,17 @@ impl Walker {
                 self.frame().text.word_break();
                 Exit::WordBreak
             }
-            ElementKind::DefinitionList => self.open_list(false, true),
-            ElementKind::Item(role) => self.open_item(role, context),
+            ElementKind::DefinitionList => self.open_list(false, true, (1, 1)),
+            ElementKind::Item(role) => self.open_item(role, element.attr("value"), context),
             ElementKind::OptionGroup => self.open_option_group(element.attr("label"), context),
             ElementKind::LayoutTable => {
                 self.interrupt();
                 self.push_table(self.data_table(), true);
                 Exit::LayoutTable
             }
-            ElementKind::Structure(role) => self.open_structure(role, element, attrs, context),
+            ElementKind::Structure(role) => {
+                self.open_structure(role, element, node, attrs, context)
+            }
         })
     }
 
@@ -344,14 +352,23 @@ impl Walker {
         &mut self,
         role: StructureRole,
         element: &Element,
+        node: NodeRef<Node>,
         attrs: &GlobalAttrs,
         context: &HtmlRenderContext,
     ) -> Exit {
         match role {
             StructureRole::List { ordered } => {
-                self.open_list(ordered || context.list_ordered_hint.unwrap_or(false), false)
+                let ordered = ordered || context.list_ordered_hint.unwrap_or(false);
+                let numbering = if element.name() == "ol" {
+                    list_numbering(element, node)
+                } else {
+                    (1, 1)
+                };
+                self.open_list(ordered, false, numbering)
             }
-            StructureRole::ListItem => self.open_item(ItemRole::ListItem, context),
+            StructureRole::ListItem => {
+                self.open_item(ItemRole::ListItem, element.attr("value"), context)
+            }
             StructureRole::Table => {
                 self.interrupt();
                 self.push_table(self.next_table, false);
@@ -513,28 +530,47 @@ impl Walker {
         Exit::Section
     }
 
-    fn open_list(&mut self, ordered: bool, is_definition: bool) -> Exit {
+    /// `numbering` is the number of the first item and the step to the next.
+    fn open_list(&mut self, ordered: bool, is_definition: bool, numbering: (i32, i32)) -> Exit {
         self.interrupt();
+        let group = self.lists.first().map_or(self.next_list, |list| list.group);
+        self.next_list += 1;
         self.lists.push(ListLevel {
             depth: self.nested_depth(),
             ordered,
             is_definition,
+            group,
+            next_number: numbering.0,
+            step: numbering.1,
         });
         Exit::List
     }
 
-    fn open_item(&mut self, role: ItemRole, context: &HtmlRenderContext) -> Exit {
+    fn open_item(
+        &mut self,
+        role: ItemRole,
+        value: Option<&str>,
+        context: &HtmlRenderContext,
+    ) -> Exit {
         self.interrupt();
         if self.folds_lists() {
             return Exit::LineBreak;
         }
-        let (list_depth, ordered) = match self.lists.last() {
+        let nested_depth = self.nested_depth();
+        let group = self.lists.first().map(|list| list.group);
+        let (list_depth, ordered, number) = match self.lists.last_mut() {
             Some(list) if list.is_definition == (role != ItemRole::ListItem) => {
-                (list.depth, list.ordered)
+                let value = value.filter(|_| list.ordered);
+                let number = value
+                    .and_then(parse_html_integer)
+                    .unwrap_or(list.next_number);
+                list.next_number = number.saturating_add(list.step);
+                (list.depth, list.ordered, list.ordered.then_some(number))
             }
             _ => (
-                self.nested_depth(),
+                nested_depth,
                 context.list_ordered_hint.unwrap_or(false),
+                None,
             ),
         };
         let block = self.blocks.len();
@@ -547,6 +583,8 @@ impl Walker {
                     ItemRole::ListItem | ItemRole::Term => list_depth,
                 },
                 ordered,
+                group,
+                number,
             })
         });
         self.push_frame(FrameKind::Item { block }, context);
@@ -558,14 +596,14 @@ impl Walker {
         let Some(label) = label.filter(|label| !label.trim().is_empty()) else {
             return Exit::Nothing;
         };
-        let exit = self.open_item(ItemRole::ListItem, context);
+        let exit = self.open_item(ItemRole::ListItem, None, context);
         self.push_text(label, HtmlWhitespaceMode::Collapse);
         if !matches!(exit, Exit::Frame) {
             self.interrupt();
             return exit;
         }
         self.close_frame();
-        self.open_list(false, false)
+        self.open_list(false, false, (1, 1))
     }
 
     fn open_cell(
@@ -718,7 +756,7 @@ impl Walker {
                 for (text, url) in content.into_links() {
                     self.push_block(Block {
                         text,
-                        links: vec![url],
+                        links: vec![TextLink { url, text: None }],
                         context: context.clone(),
                         ..Block::marker(BlockKind::Link)
                     });
@@ -752,7 +790,10 @@ impl Walker {
             links: self
                 .links
                 .last()
-                .map(|link| link.url.clone())
+                .map(|link| TextLink {
+                    url: link.url.clone(),
+                    text: None,
+                })
                 .into_iter()
                 .collect(),
             context: context.clone(),
@@ -859,6 +900,21 @@ fn meaningless_container(tag: &str) -> Option<&'static str> {
     ["div", "main", "header", "footer", "nav", "form"]
         .into_iter()
         .find(|&name| name == tag)
+}
+
+/// The number of the first item of an `<ol>`, and the step to the next one.
+fn list_numbering(element: &Element, node: NodeRef<Node>) -> (i32, i32) {
+    let start = element.attr("start").and_then(parse_html_integer);
+    if element.attr("reversed").is_none() {
+        return (start.unwrap_or(1), 1);
+    }
+    let count_items = || {
+        let items = node
+            .children()
+            .filter(|child| child.value().as_element().is_some_and(|e| e.name() == "li"));
+        i32::try_from(items.count()).unwrap_or(i32::MAX)
+    };
+    (start.unwrap_or_else(count_items), -1)
 }
 
 /// The text an `<input>` shows: its value, or the hint shown in its place.

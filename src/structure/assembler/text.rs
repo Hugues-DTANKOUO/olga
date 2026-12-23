@@ -178,7 +178,7 @@ impl Assembler {
         let mut meta = Vec::new();
         for hint in &prim.hints {
             match &hint.kind {
-                HintKind::Link { url } => {
+                HintKind::Link { url, .. } => {
                     meta.push(("link_url".to_string(), url.clone()));
                 }
                 HintKind::ExpandedText { text } => {
@@ -199,7 +199,7 @@ impl Assembler {
     pub(super) fn propagate_inline_metadata(prim: &Primitive, node: &mut DocumentNode) {
         for hint in &prim.hints {
             match &hint.kind {
-                HintKind::Link { url } => {
+                HintKind::Link { url, .. } => {
                     node.metadata
                         .entry("link_url".to_string())
                         .or_insert_with(|| url.clone());
@@ -243,7 +243,7 @@ impl Assembler {
             match &hint.kind {
                 HintKind::Strong => is_bold = true,
                 HintKind::Emphasis => is_italic = true,
-                HintKind::Link { url } => link_url = Some(url.clone()),
+                HintKind::Link { url, .. } => link_url = Some(url.clone()),
                 _ => {}
             }
         }

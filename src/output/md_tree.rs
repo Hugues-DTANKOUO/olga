@@ -80,11 +80,11 @@ fn render_node(node: &DocumentNode, out: &mut String) {
         }
 
         NodeKind::List { ordered } => {
-            for (depth, rank, text) in list_items(node) {
+            for (depth, number, text) in list_items(node) {
                 // Four columns nest under both `- ` and `10. `.
                 let indent = depth * 4;
                 let marker = if *ordered {
-                    format!("{rank}. ")
+                    format!("{number}. ")
                 } else {
                     "- ".to_string()
                 };

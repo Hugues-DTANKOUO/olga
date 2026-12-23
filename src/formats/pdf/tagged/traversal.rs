@@ -88,7 +88,8 @@ fn traverse_structure_element(
 
     let pushed_table = matches!(elem.struct_type, StructType::Table);
     if pushed_table {
-        state.table_stack.push(TableState::new());
+        state.table_stack.push(TableState::new(state.table_count));
+        state.table_count += 1;
     }
 
     let previous_row = if matches!(elem.struct_type, StructType::TR) {

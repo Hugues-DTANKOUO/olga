@@ -1,460 +1,311 @@
+//! Reads the cells of a worksheet part.
+
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+
 use quick_xml::events::{BytesStart, Event};
 use quick_xml::reader::Reader as XmlReader;
 
-use crate::error::{IdpError, IdpResult, Warning, WarningKind};
-use crate::formats::package::decode_xml;
+use crate::error::{Warning, WarningKind};
 use crate::formats::xml_utils::{attr_value, local_name, resolve_general_ref};
 
 use super::super::number_format::{
     CellNumberFormat, FormatOptions, format_value, push_format_warnings_into,
 };
-use super::super::rich_text::RichText;
-use super::super::types::SheetNativeMetadata;
-use super::super::workbook_support::WorkbookStyleProfile;
+use super::super::rich_text::{RichText, unescape_xstring};
+use super::WorkbookContext;
 use super::metadata::{MAX_ROWS, parse_cell_ref};
-use super::{RawSheetDecodeContext, SheetValueMode};
 
-#[derive(Debug, Clone, Copy, Default)]
-pub(super) struct RawSheetProfile {
-    pub(super) total_rows: u32,
-    pub(super) total_cols: u32,
-    pub(super) heuristic_header_row: Option<u32>,
+/// One cell with something to show.
+#[derive(Debug)]
+pub(super) struct SheetCell<'a> {
+    pub(super) row: u32,
+    pub(super) col: u32,
+    pub(super) content: Cow<'a, str>,
+    /// Stored as text, as opposed to a number, a date, a boolean or an error.
+    pub(super) is_text: bool,
 }
 
-pub(super) fn scan_raw_sheet_profile(
-    xml: &[u8],
-    metadata: &SheetNativeMetadata,
-) -> IdpResult<RawSheetProfile> {
-    let xml = decode_xml(xml);
-    let mut reader = XmlReader::from_str(&xml);
-    reader.config_mut().trim_text(true);
+/// Read every non-empty cell, in document order.
+///
+/// Whatever cannot be read costs only itself: a cell that makes no sense is
+/// skipped, and an XML error keeps the cells before it. Both leave a warning.
+pub(super) fn read_sheet_cells<'a>(
+    xml: &str,
+    sheet_name: &str,
+    page: u32,
+    workbook: &'a WorkbookContext,
+    text_budget: &mut usize,
+    warnings: &mut Vec<Warning>,
+) -> Vec<SheetCell<'a>> {
+    let mut reader = XmlReader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    reader.config_mut().expand_empty_elements = true;
     let mut buf = Vec::new();
-    let mut profile = RawSheetProfile::default();
-    let mut current_row = 0u32;
-    let mut current_col = 0u32;
-    // Hidden rows are UI-visibility metadata only (see SheetContext::new); the
-    // header heuristic therefore considers row 0 directly, matching pandas /
-    // openpyxl / calamine semantics where hidden cells remain part of the
-    // logical workbook.
-    let mut first_row_any_string = false;
-    let mut first_row_all_strings_or_empty = true;
-    let mut has_following_row = false;
+    let mut cells = Vec::new();
+    let mut problems = CellProblems::default();
+    let (mut row, mut col) = (0u32, 0u32);
 
     loop {
+        buf.clear();
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e)) if local_name(e.name()) == "row" => {
-                current_row = row_index_from_attrs(e, current_row);
-                current_col = 0;
-                profile.total_rows = profile.total_rows.max(current_row.saturating_add(1));
-
-                if current_row > 0 {
-                    has_following_row = true;
-                }
+                row = row_index(e).unwrap_or(row);
+                col = 0;
             }
-            Ok(Event::End(ref e)) if local_name(e.name()) == "row" => {
-                current_row = current_row.saturating_add(1);
-                current_col = 0;
-            }
+            Ok(Event::End(ref e)) if local_name(e.name()) == "row" => row += 1,
             Ok(Event::Start(ref e)) if local_name(e.name()) == "c" => {
-                let (row_idx, col_idx) = cell_ref_from_attrs(e, current_row, current_col)?;
-                current_row = row_idx;
-                current_col = col_idx;
-                profile.total_rows = profile.total_rows.max(row_idx.saturating_add(1));
-                profile.total_cols = profile.total_cols.max(col_idx.saturating_add(1));
-
-                if row_idx == 0 {
-                    match cell_type_from_attrs(e).as_deref() {
-                        Some("s" | "str" | "inlineStr") => first_row_any_string = true,
-                        Some(_) | None => first_row_all_strings_or_empty = false,
+                let attributes = CellAttributes::parse(e);
+                let value = match CellValue::read(&mut reader) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        problems.add(WarningKind::MalformedContent, "xml", || error);
+                        break;
                     }
+                };
+                match &attributes.reference {
+                    None => {}
+                    Some(reference) => match parse_cell_ref(reference) {
+                        Some(position) => (row, col) = position,
+                        None => {
+                            problems.add(WarningKind::MalformedContent, "ref", || {
+                                format!("Malformed cell reference '{reference}'; skipped cell")
+                            });
+                            continue;
+                        }
+                    },
                 }
-
-                skip_cell_to_end(&mut reader)?;
-                current_col = current_col.saturating_add(1);
-            }
-            Ok(Event::Empty(ref e)) if local_name(e.name()) == "c" => {
-                let (row_idx, col_idx) = cell_ref_from_attrs(e, current_row, current_col)?;
-                current_row = row_idx;
-                current_col = col_idx.saturating_add(1);
-                profile.total_rows = profile.total_rows.max(row_idx.saturating_add(1));
-                // A self-closing cell holds no value, so it says nothing about
-                // row 0 being a header. Excel writes one for every cell a
-                // merge covers and for every cell that is only formatted.
-                profile.total_cols = profile.total_cols.max(col_idx.saturating_add(1));
+                let content = value.render(&attributes, page, workbook, &mut problems, warnings);
+                if !content.is_empty() {
+                    let Some(remaining) = text_budget.checked_sub(content.len()) else {
+                        problems.add(WarningKind::TruncatedContent, "budget", || {
+                            "The workbook expands past the text limit; skipped the rest".into()
+                        });
+                        break;
+                    };
+                    *text_budget = remaining;
+                    cells.push(SheetCell {
+                        row,
+                        col,
+                        content,
+                        is_text: matches!(
+                            attributes.cell_type.as_deref(),
+                            Some("s" | "str" | "inlineStr")
+                        ),
+                    });
+                }
+                col += 1;
             }
             Ok(Event::Eof) => break,
-            Err(e) => {
-                return Err(IdpError::Decode {
-                    context: "xlsx raw sheet profile".to_string(),
-                    message: e.to_string(),
-                });
+            Err(error) => {
+                problems.add(WarningKind::MalformedContent, "xml", || error.to_string());
+                break;
             }
             _ => {}
         }
-        buf.clear();
     }
 
-    // A comment attached to an otherwise-empty cell is still authored
-    // content (annotation-only cells are the whole point of the comments
-    // feature in Excel — "Insert Comment" on a blank cell). Make sure the
-    // grid bounds cover every commented cell, not just the `<c>`-element-
-    // backed ones, so `SheetContext` accepts the commented (row, col)
-    // pairs the emit pass will later revisit as comment-only cells.
-    let (comment_row_bound, comment_col_bound) = comment_bounds(metadata);
-    profile.total_rows = profile.total_rows.max(comment_row_bound);
-    profile.total_cols = profile.total_cols.max(comment_col_bound);
-
-    if metadata.native_tables.is_empty()
-        && has_following_row
-        && first_row_all_strings_or_empty
-        && first_row_any_string
-    {
-        profile.heuristic_header_row = Some(0);
-    }
-
-    Ok(profile)
+    problems.report(sheet_name, page, warnings);
+    cells
 }
 
-/// Compute the exclusive bounds `(row_count, col_count)` required to fit
-/// every commented cell declared in the sheet's native metadata.
-///
-/// Returns `(0, 0)` when there are no comments, so `.max(...)` against the
-/// data-derived bounds is a no-op on the common case. On a sheet with any
-/// comment, this returns `(max_row + 1, max_col + 1)` — bounds big enough
-/// that every commented cell is a valid index into `SheetContext`'s
-/// identity-mapped offset tables.
-pub(super) fn comment_bounds(metadata: &SheetNativeMetadata) -> (u32, u32) {
-    let mut row_bound = 0u32;
-    let mut col_bound = 0u32;
-    for &(row, col) in metadata.comments.keys() {
-        row_bound = row_bound.max(row.saturating_add(1));
-        col_bound = col_bound.max(col.saturating_add(1));
-    }
-    (row_bound, col_bound)
-}
-
-pub(super) fn determine_sheet_value_mode(
-    xml: &[u8],
-    style_profile: &WorkbookStyleProfile,
-) -> (SheetValueMode, bool) {
-    let xml = decode_xml(xml);
-    let mut reader = XmlReader::from_str(&xml);
-    reader.config_mut().trim_text(true);
-    let mut buf = Vec::new();
-    let mut uses_shared_strings = false;
-
-    loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) if local_name(e.name()) == "c" => {
-                let cell_type = cell_type_from_attrs(e);
-                let style_idx = cell_style_from_attrs(e);
-                if matches!(cell_type.as_deref(), Some("s")) {
-                    uses_shared_strings = true;
-                }
-
-                if cell_requires_workbook_decoder(cell_type.as_deref(), style_idx, style_profile) {
-                    return (SheetValueMode::WorkbookDecoder, uses_shared_strings);
-                }
-            }
-            Ok(Event::Eof) => break,
-            Err(_) => return (SheetValueMode::WorkbookDecoder, uses_shared_strings),
-            _ => {}
-        }
-        buf.clear();
-    }
-
-    (SheetValueMode::RawXmlStreaming, uses_shared_strings)
-}
-
-pub(super) fn row_index_from_attrs(start: &BytesStart<'_>, fallback_row: u32) -> u32 {
-    start
-        .attributes()
+fn row_index(row: &BytesStart<'_>) -> Option<u32> {
+    row.attributes()
         .flatten()
         .find(|attr| local_name(attr.key) == "r")
         .and_then(|attr| attr_value(&attr).parse::<u32>().ok())
         .filter(|row| (1..=MAX_ROWS).contains(row))
         .map(|row| row - 1)
-        .unwrap_or(fallback_row)
 }
 
-pub(super) fn cell_ref_from_attrs(
-    start: &BytesStart<'_>,
-    current_row: u32,
-    current_col: u32,
-) -> IdpResult<(u32, u32)> {
-    start
-        .attributes()
-        .flatten()
-        .find(|attr| local_name(attr.key) == "r")
-        .map(|attr| {
-            parse_cell_ref(&attr_value(&attr)).ok_or_else(|| IdpError::Decode {
-                context: "xlsx raw cell reference".to_string(),
-                message: format!("Malformed cell reference '{}'", attr_value(&attr)),
-            })
-        })
-        .transpose()
-        .map(|value| value.unwrap_or((current_row, current_col)))
+#[derive(Default)]
+struct CellAttributes {
+    reference: Option<String>,
+    cell_type: Option<String>,
+    style: Option<u32>,
 }
 
-pub(super) fn read_raw_cell_content(
-    reader: &mut XmlReader<&[u8]>,
-    start: &BytesStart<'_>,
-    raw_ctx: &mut RawSheetDecodeContext<'_>,
-    sheet_name: &str,
-) -> IdpResult<String> {
-    let cell_type = cell_type_from_attrs(start);
-    let style_idx = cell_style_from_attrs(start);
-    let mut buf = Vec::new();
-    let mut value_text = String::new();
-    let mut inline_text = RichText::default();
-    let mut capture_value = false;
-    let mut has_formula = false;
-    let mut saw_value_element = false;
-    let mut saw_inline_string = false;
-
-    loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) if local_name(e.name()) == "f" => {
-                has_formula = true;
+impl CellAttributes {
+    fn parse(cell: &BytesStart<'_>) -> Self {
+        let mut parsed = Self::default();
+        for attr in cell.attributes().flatten() {
+            match local_name(attr.key) {
+                "r" => parsed.reference = Some(attr_value(&attr)),
+                "t" => parsed.cell_type = Some(attr_value(&attr)),
+                "s" => parsed.style = attr_value(&attr).parse().ok(),
+                _ => {}
             }
-            Ok(Event::Start(ref e)) if local_name(e.name()) == "v" => {
-                capture_value = true;
-                saw_value_element = true;
-            }
-            Ok(Event::End(ref e)) if local_name(e.name()) == "v" => {
-                capture_value = false;
-            }
-            Ok(Event::Start(ref e)) if local_name(e.name()) == "is" => {
-                saw_inline_string = true;
-            }
-            Ok(Event::Text(ref e)) => {
-                if capture_value {
-                    value_text.push_str(e);
-                } else {
-                    inline_text.text(e);
-                }
-            }
-            Ok(Event::GeneralRef(ref e)) => {
-                if capture_value {
-                    value_text.extend(resolve_general_ref(e));
-                } else {
-                    inline_text.reference(e);
-                }
-            }
-            Ok(Event::End(ref e)) if local_name(e.name()) == "c" => break,
-            Ok(Event::Start(ref e)) => inline_text.start(local_name(e.name())),
-            Ok(Event::End(ref e)) => inline_text.end(local_name(e.name())),
-            Ok(Event::Eof) => {
-                return Err(IdpError::Decode {
-                    context: "xlsx raw sheet cell".to_string(),
-                    message: "Unexpected EOF while reading cell".to_string(),
-                });
-            }
-            Err(err) => {
-                return Err(IdpError::Decode {
-                    context: "xlsx raw sheet cell".to_string(),
-                    message: err.to_string(),
-                });
-            }
-            _ => {}
         }
-        buf.clear();
+        parsed
     }
+}
 
-    if has_formula && !saw_value_element && !saw_inline_string {
-        raw_ctx.warnings.push(Warning {
-            kind: WarningKind::PartialExtraction,
-            message: format!(
-                "Formula cell in sheet '{}' had no cached value on the raw XLSX path; skipped cell content",
-                sheet_name
-            ),
-            page: Some(raw_ctx.page),
-        });
-        return Ok(String::new());
-    }
+/// Raw content of a `<c>` element.
+#[derive(Default)]
+struct CellValue {
+    has_formula: bool,
+    /// Text of `<v>`, when present.
+    value: Option<String>,
+    /// Text of `<is>`.
+    inline: String,
+}
 
-    Ok(match cell_type.as_deref() {
-        Some("s") => {
-            let Some(index) = value_text.parse::<usize>().ok() else {
-                raw_ctx.warnings.push(Warning {
-                    kind: WarningKind::MalformedContent,
-                    message: format!(
-                        "Shared string index '{}' is malformed in sheet '{}'",
-                        value_text, sheet_name
-                    ),
-                    page: Some(raw_ctx.page),
-                });
-                return Ok(String::new());
-            };
-            raw_ctx
-                .shared_strings
-                .get(index)
-                .cloned()
-                .unwrap_or_else(|| {
-                    raw_ctx.warnings.push(Warning {
-                        kind: WarningKind::PartialExtraction,
-                        message: format!(
-                            "Shared string index {} is out of bounds in sheet '{}'",
-                            index, sheet_name
-                        ),
-                        page: Some(raw_ctx.page),
-                    });
-                    String::new()
-                })
-        }
-        Some("inlineStr") => inline_text.take(),
-        Some("str") | Some("d") => value_text,
-        None | Some("n") => {
-            // Apply the cell's display format (style-driven) to the raw
-            // numeric value through the POI-aligned `format_value`
-            // engine. Two short-circuits keep the path strictly
-            // non-regressive for unstyled / text-styled cells:
-            //
-            // * The classifier returns `Default` for cells with no
-            //   styled format (no `s=` attribute, or style index
-            //   resolves to numFmtId `0`/General) — we keep the raw
-            //   textual numeric, same as before the format-preservation
-            //   path landed.
-            // * The classifier returns `Text` for numFmtId `49` (`@`):
-            //   POI's text formatter on a numeric value would render
-            //   via General, but the raw stored text (e.g. `"5"` for
-            //   the integer 5) is what the user typed and what
-            //   downstream consumers expect. Keep the raw text.
-            //
-            // For everything else (Date / Percent / Currency / Number,
-            // plus the grammar the classifier collapses to `Default`
-            // like scientific, literal suffix, and custom sign-bearing
-            // sections), we resolve the raw format code from the style
-            // profile and dispatch through `format_value`. Any
-            // degradation surfaced on the returned `FormattedValue` is
-            // bridged into the sheet-pipeline's `Warning` channel so
-            // telemetry can count it by kind.
-            let classification = raw_ctx.style_profile.format_for_style(style_idx);
-            match classification {
-                CellNumberFormat::Default | CellNumberFormat::Text => value_text,
-                _ => match value_text.parse::<f64>().ok() {
-                    Some(value) => {
-                        let format_code = raw_ctx
-                            .style_profile
-                            .format_code_for_style(style_idx)
-                            .unwrap_or("");
-                        let opts = FormatOptions {
-                            date_1904: raw_ctx.date_1904,
-                        };
-                        let fv = format_value(value, format_code, &opts);
-                        push_format_warnings_into(&fv, Some(raw_ctx.page), raw_ctx.warnings);
-                        fv.text
+impl CellValue {
+    fn read(reader: &mut XmlReader<&[u8]>) -> Result<Self, String> {
+        let mut cell = Self::default();
+        let mut inline = RichText::default();
+        let mut in_value = false;
+        let mut buf = Vec::new();
+
+        loop {
+            buf.clear();
+            let event = reader
+                .read_event_into(&mut buf)
+                .map_err(|error| error.to_string())?;
+            match event {
+                Event::Start(ref e) => match local_name(e.name()) {
+                    "f" => cell.has_formula = true,
+                    "v" => {
+                        in_value = true;
+                        cell.value.get_or_insert_default();
                     }
-                    None => {
-                        raw_ctx.warnings.push(Warning {
-                            kind: WarningKind::MalformedContent,
-                            message: format!(
-                                "Styled numeric cell in sheet '{}' carried non-numeric value '{}'",
-                                sheet_name, value_text
-                            ),
-                            page: Some(raw_ctx.page),
-                        });
-                        value_text
-                    }
+                    name => inline.start(name),
                 },
+                Event::End(ref e) => match local_name(e.name()) {
+                    "c" => break,
+                    "v" => in_value = false,
+                    name => inline.end(name),
+                },
+                Event::Text(ref e) => match &mut cell.value {
+                    Some(value) if in_value => value.push_str(e),
+                    _ => inline.text(e),
+                },
+                Event::CData(ref e) => match &mut cell.value {
+                    Some(value) if in_value => value.push_str(e),
+                    _ => inline.text(e),
+                },
+                Event::GeneralRef(ref e) => match &mut cell.value {
+                    Some(value) if in_value => value.extend(resolve_general_ref(e)),
+                    _ => inline.reference(e),
+                },
+                Event::Eof => return Err("The sheet ends inside a cell".to_string()),
+                _ => {}
             }
         }
-        Some("b") => {
-            if matches!(value_text.as_str(), "1" | "true") {
-                "true".to_string()
-            } else {
-                "false".to_string()
-            }
-        }
-        Some("e") => {
-            if value_text.is_empty() {
-                String::new()
-            } else {
-                format!("#ERR:{}", value_text)
-            }
-        }
-        Some(other) => {
-            raw_ctx.warnings.push(Warning {
-                kind: WarningKind::PartialExtraction,
-                message: format!(
-                    "Unsupported raw XLSX cell type '{}' in sheet '{}'; skipped cell content",
-                    other, sheet_name
-                ),
-                page: Some(raw_ctx.page),
+        cell.inline = inline.take();
+        Ok(cell)
+    }
+
+    /// The text Excel would show for this cell.
+    fn render<'a>(
+        self,
+        attributes: &CellAttributes,
+        page: u32,
+        workbook: &'a WorkbookContext,
+        problems: &mut CellProblems,
+        warnings: &mut Vec<Warning>,
+    ) -> Cow<'a, str> {
+        if self.has_formula && self.value.is_none() && self.inline.is_empty() {
+            problems.add(WarningKind::PartialExtraction, "formula", || {
+                "Formula cell had no cached value; skipped cell content".to_string()
             });
-            String::new()
+            return Cow::default();
         }
-    })
-}
+        let value = self.value.unwrap_or_default();
 
-/// Return `true` when a cell carries a feature the raw XML path cannot
-/// decode losslessly — in which case the sheet is routed through calamine's
-/// workbook decoder instead.
-///
-/// Prior to the style-aware raw path, *any* styled numeric (dates) forced
-/// the whole sheet to the workbook decoder. That decoder then had to
-/// stringify `Data::Float(46115.0)` via `format!("{}", f)` — which loses
-/// all format information calamine never captured in the first place
-/// ([documented upstream][1]: "no support for reading extra contents such
-/// as formatting"). So every format-preserving sheet ended up losing its
-/// format, and the budget / currency / percent anomalies tracked to this
-/// exact routing.
-///
-/// The raw path now carries a pre-resolved `CellNumberFormat` for each
-/// style index, so styled numerics stay on the raw path and render at
-/// extraction time against the style profile. The only reason to escape
-/// to calamine now is cell types the raw path really cannot interpret.
-///
-/// [1]: https://github.com/tafia/calamine#readme
-fn cell_requires_workbook_decoder(
-    cell_type: Option<&str>,
-    _style_idx: Option<u32>,
-    _style_profile: &WorkbookStyleProfile,
-) -> bool {
-    match cell_type {
-        None | Some("n" | "s" | "str" | "inlineStr" | "b" | "e" | "d") => false,
-        Some(_) => true,
+        Cow::Owned(match attributes.cell_type.as_deref() {
+            Some("s") => {
+                let string = value
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|index| workbook.shared_strings.get(index));
+                return match string {
+                    Some(string) => Cow::Borrowed(string),
+                    None => {
+                        problems.add(WarningKind::PartialExtraction, "string", || {
+                            format!("Shared string index '{value}' does not exist")
+                        });
+                        Cow::default()
+                    }
+                };
+            }
+            Some("inlineStr") => self.inline,
+            Some("str") => unescape_xstring(value),
+            Some("d") => value,
+            None | Some("n") => numeric_text(value, attributes.style, page, workbook, warnings),
+            Some("b") => matches!(value.trim(), "1" | "true").to_string(),
+            Some("e") if value.is_empty() => value,
+            Some("e") => format!("#ERR:{value}"),
+            Some(unknown) => {
+                problems.add(WarningKind::UnsupportedElement, "type", || {
+                    format!("Unknown cell type '{unknown}'; kept its raw value")
+                });
+                if value.is_empty() { self.inline } else { value }
+            }
+        })
     }
 }
 
-fn cell_type_from_attrs(start: &BytesStart<'_>) -> Option<String> {
-    start
-        .attributes()
-        .flatten()
-        .find(|attr| local_name(attr.key) == "t")
-        .map(|attr| attr_value(&attr))
-}
-
-fn cell_style_from_attrs(start: &BytesStart<'_>) -> Option<u32> {
-    start
-        .attributes()
-        .flatten()
-        .find(|attr| local_name(attr.key) == "s")
-        .and_then(|attr| attr_value(&attr).parse::<u32>().ok())
-}
-
-fn skip_cell_to_end(reader: &mut XmlReader<&[u8]>) -> IdpResult<()> {
-    let mut depth = 1usize;
-    let mut buf = Vec::new();
-    while depth > 0 {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) if local_name(e.name()) == "c" => depth += 1,
-            Ok(Event::End(ref e)) if local_name(e.name()) == "c" => depth -= 1,
-            Ok(Event::Eof) => {
-                return Err(IdpError::Decode {
-                    context: "xlsx raw sheet profile".to_string(),
-                    message: "Unexpected EOF while skipping cell".to_string(),
-                });
-            }
-            Err(err) => {
-                return Err(IdpError::Decode {
-                    context: "xlsx raw sheet profile".to_string(),
-                    message: err.to_string(),
-                });
-            }
-            _ => {}
-        }
-        buf.clear();
+/// Display a stored number through the cell's number format.
+///
+/// Cells without a format, and cells formatted as text (`@`), keep the
+/// digits as stored.
+fn numeric_text(
+    value: String,
+    style: Option<u32>,
+    page: u32,
+    workbook: &WorkbookContext,
+    warnings: &mut Vec<Warning>,
+) -> String {
+    if matches!(
+        workbook.styles.format_for_style(style),
+        CellNumberFormat::Default | CellNumberFormat::Text
+    ) {
+        return value;
     }
-    Ok(())
+    let Ok(number) = value.trim().parse::<f64>() else {
+        if !value.trim().is_empty() {
+            warnings.push(Warning {
+                kind: WarningKind::MalformedContent,
+                message: format!("Styled numeric cell carried non-numeric value '{value}'"),
+                page: Some(page),
+            });
+        }
+        return value;
+    };
+    let code = workbook.styles.format_code_for_style(style).unwrap_or("");
+    let options = FormatOptions {
+        date_1904: workbook.date_1904,
+    };
+    let formatted = format_value(number, code, &options);
+    push_format_warnings_into(&formatted, Some(page), warnings);
+    formatted.text
+}
+
+/// Problems met while reading cells, one warning per kind of problem.
+///
+/// The same defect usually repeats on thousands of cells.
+#[derive(Default)]
+struct CellProblems(BTreeMap<&'static str, (WarningKind, String, usize)>);
+
+impl CellProblems {
+    fn add(&mut self, kind: WarningKind, key: &'static str, message: impl FnOnce() -> String) {
+        self.0.entry(key).or_insert_with(|| (kind, message(), 0)).2 += 1;
+    }
+
+    fn report(self, sheet_name: &str, page: u32, warnings: &mut Vec<Warning>) {
+        for (kind, message, count) in self.0.into_values() {
+            let times = if count > 1 {
+                format!(" ({count} cells)")
+            } else {
+                String::new()
+            };
+            warnings.push(Warning {
+                kind,
+                message: format!("Sheet '{sheet_name}': {message}{times}"),
+                page: Some(page),
+            });
+        }
+    }
 }

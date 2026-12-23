@@ -6,13 +6,11 @@
 //! it, a cell before the images it contains), and a `rowspan` is only final at
 //! the end of its row group.
 
-use std::rc::Rc;
-
 use crate::model::*;
 use crate::pipeline::PrimitiveSink;
 
 use super::super::structure::{ItemRole, TextRole};
-use super::super::text::resolve_text_direction;
+use super::super::text::{TextLink, resolve_text_direction};
 use super::super::types::HtmlRenderContext;
 
 const Y_STEP: f32 = 0.02;
@@ -39,6 +37,9 @@ pub(super) enum BlockKind {
         role: ItemRole,
         depth: u8,
         ordered: bool,
+        /// The outermost list the item belongs to.
+        group: Option<u32>,
+        number: Option<i32>,
     },
     Cell(CellSpan),
     Image {
@@ -58,7 +59,7 @@ pub(super) enum BlockKind {
 pub(super) struct Block {
     pub kind: BlockKind,
     pub text: String,
-    pub links: Vec<Rc<str>>,
+    pub links: Vec<TextLink>,
     pub context: HtmlRenderContext,
     /// The data table the block belongs to, 0 outside tables.
     pub table: u32,
@@ -135,8 +136,17 @@ fn into_primitive(block: Block, y: f32, height: f32, source_order: u64) -> Primi
         text,
         links,
         context,
-        ..
+        table,
     } = block;
+    let is_cell = matches!(
+        kind,
+        BlockKind::Cell(_)
+            | BlockKind::Image { cell: Some(_), .. }
+            | BlockKind::Image {
+                within: Some(_),
+                ..
+            }
+    );
 
     let (style, hint) = match kind {
         BlockKind::Image { alt, cell, within } => {
@@ -161,7 +171,7 @@ fn into_primitive(block: Block, y: f32, height: f32, source_order: u64) -> Primi
             if let Some(hint) = hint {
                 primitive = primitive.with_hint(SemanticHint::from_format(hint));
             }
-            return with_links(primitive, &links);
+            return with_context(primitive, is_cell.then_some(table), links);
         }
         BlockKind::Empty | BlockKind::Rule | BlockKind::Link => (BODY, None),
         BlockKind::Text(role) => {
@@ -172,6 +182,8 @@ fn into_primitive(block: Block, y: f32, height: f32, source_order: u64) -> Primi
             role,
             depth,
             ordered,
+            group,
+            number,
         } => {
             let indent = 0.03 * f32::from(depth);
             let style = match role {
@@ -185,7 +197,8 @@ fn into_primitive(block: Block, y: f32, height: f32, source_order: u64) -> Primi
             let hint = HintKind::ListItem {
                 depth,
                 ordered,
-                list_group: None,
+                list_group: group,
+                number,
             };
             (style, Some(hint))
         }
@@ -235,13 +248,17 @@ fn into_primitive(block: Block, y: f32, height: f32, source_order: u64) -> Primi
     if let Some(hint) = hint {
         primitive = primitive.with_hint(SemanticHint::from_format(hint));
     }
-    with_links(primitive, &links)
+    with_context(primitive, is_cell.then_some(table), links)
 }
 
-fn with_links(mut primitive: Primitive, links: &[Rc<str>]) -> Primitive {
-    for url in links {
+fn with_context(mut primitive: Primitive, table: Option<u32>, links: Vec<TextLink>) -> Primitive {
+    if let Some(id) = table {
+        primitive = primitive.with_hint(SemanticHint::from_format(HintKind::InTable { id }));
+    }
+    for TextLink { url, text } in links {
         primitive = primitive.with_hint(SemanticHint::from_format(HintKind::Link {
             url: url.to_string(),
+            text,
         }));
     }
     primitive
@@ -257,6 +274,7 @@ fn cell_hint(cell: CellSpan) -> HintKind {
     } = cell;
     if is_header {
         HintKind::TableHeader {
+            row,
             col,
             rowspan,
             colspan,

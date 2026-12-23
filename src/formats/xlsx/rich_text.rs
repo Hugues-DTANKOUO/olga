@@ -51,6 +51,53 @@ impl RichText {
 
     /// Return the text collected so far and start over.
     pub(super) fn take(&mut self) -> String {
-        std::mem::take(self).text
+        unescape_xstring(std::mem::take(self).text)
+    }
+}
+
+/// Decode the `_xHHHH_` escapes of an `ST_Xstring` (ECMA-376-1 §22.9.2.19).
+///
+/// They stand for characters XML cannot carry, and Excel also writes them for
+/// carriage returns. A literal `_x000D_` is itself escaped, as `_x005F_x000D_`.
+pub(super) fn unescape_xstring(text: String) -> String {
+    if !text.contains("_x") {
+        return text;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text.as_str();
+    while let Some(at) = rest.find("_x") {
+        let decoded = rest
+            .get(at + 2..at + 7)
+            .and_then(|code| code.strip_suffix('_'))
+            .filter(|code| code.bytes().all(|b| b.is_ascii_hexdigit()))
+            .and_then(|code| char::from_u32(u32::from_str_radix(code, 16).ok()?));
+        let (end, next) = if decoded.is_some() {
+            (at, at + 7)
+        } else {
+            (at + 2, at + 2)
+        };
+        out.push_str(&rest[..end]);
+        out.extend(decoded);
+        rest = &rest[next..];
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xstring_escapes() {
+        for (stored, shown) in [
+            ("a_x000D_b", "a\rb"),
+            ("_x005F_x000D_", "_x000D_"),
+            ("_x00e9_t_x00E9_", "été"),
+            ("max_x_y _xZZZZ_ _x12", "max_x_y _xZZZZ_ _x12"),
+            ("_xD800_é_x", "_xD800_é_x"),
+        ] {
+            assert_eq!(unescape_xstring(stored.to_string()), shown);
+        }
     }
 }

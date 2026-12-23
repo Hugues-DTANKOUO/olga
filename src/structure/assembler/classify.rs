@@ -48,6 +48,7 @@ impl Assembler {
                     );
                 }
                 HintKind::TableHeader {
+                    row,
                     col,
                     rowspan,
                     colspan,
@@ -56,7 +57,7 @@ impl Assembler {
                         best,
                         1,
                         PrimaryRole::TableCell {
-                            row: 0,
+                            row: *row,
                             col: *col,
                             rowspan: *rowspan,
                             colspan: *colspan,
@@ -87,6 +88,7 @@ impl Assembler {
                     depth,
                     ordered,
                     list_group,
+                    number,
                 } => {
                     candidate!(
                         best,
@@ -96,6 +98,7 @@ impl Assembler {
                             ordered: *ordered,
                             confidence: hint.confidence,
                             list_group: *list_group,
+                            number: *number,
                         }
                     );
                 }
@@ -188,7 +191,8 @@ impl Assembler {
                         }
                     );
                 }
-                HintKind::Link { .. }
+                HintKind::InTable { .. }
+                | HintKind::Link { .. }
                 | HintKind::Emphasis
                 | HintKind::Strong
                 | HintKind::ExpandedText { .. } => {}

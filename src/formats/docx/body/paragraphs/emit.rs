@@ -23,7 +23,10 @@ pub(in super::super) fn attach_link_hint(
     hyperlink_url: Option<String>,
 ) -> Primitive {
     if let Some(url) = hyperlink_url {
-        push_hint_once(&mut prim, SemanticHint::from_format(HintKind::Link { url }));
+        push_hint_once(
+            &mut prim,
+            SemanticHint::from_format(HintKind::Link { url, text: None }),
+        );
     }
     prim
 }
@@ -389,7 +392,10 @@ pub(in super::super) fn emit_paragraph(
         if let Some(ref url) = run.hyperlink_url {
             push_hint_once(
                 &mut prim,
-                SemanticHint::from_format(HintKind::Link { url: url.clone() }),
+                SemanticHint::from_format(HintKind::Link {
+                    url: url.clone(),
+                    text: None,
+                }),
             );
         }
     }

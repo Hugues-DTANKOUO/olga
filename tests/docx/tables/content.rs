@@ -136,13 +136,13 @@ fn decode_table_cell_paragraph_preserves_multiple_links_and_note_hints() {
     assert!(paragraph.hints.iter().any(|hint| {
         matches!(
             hint.kind,
-            HintKind::Link { ref url } if url == "https://example.com/one"
+            HintKind::Link { ref url, .. } if url == "https://example.com/one"
         )
     }));
     assert!(paragraph.hints.iter().any(|hint| {
         matches!(
             hint.kind,
-            HintKind::Link { ref url } if url == "https://example.com/two"
+            HintKind::Link { ref url, .. } if url == "https://example.com/two"
         )
     }));
     assert!(

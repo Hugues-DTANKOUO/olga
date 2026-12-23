@@ -154,14 +154,24 @@ impl TableGrid {
     }
 }
 
-/// The HTML rules for non-negative integers: leading digits count, whatever
-/// follows them is ignored.
-fn parse_non_negative(value: &str) -> Option<u32> {
+/// The HTML rules for integers: leading digits count, whatever follows them is
+/// ignored. Values out of range are brought back to it.
+pub(super) fn parse_html_integer(value: &str) -> Option<i32> {
     let value = value.trim_start();
-    let value = value.strip_prefix('+').unwrap_or(value);
-    let digits = value.len() - value.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-    if digits == 0 {
+    let (is_negative, digits) = match value.strip_prefix('-') {
+        Some(digits) => (true, digits),
+        None => (false, value.strip_prefix('+').unwrap_or(value)),
+    };
+    let end = digits
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(digits.len());
+    if end == 0 {
         return None;
     }
-    Some(value[..digits].parse().unwrap_or(u32::MAX))
+    let magnitude = digits[..end].parse().unwrap_or(i32::MAX);
+    Some(if is_negative { -magnitude } else { magnitude })
+}
+
+fn parse_non_negative(value: &str) -> Option<u32> {
+    u32::try_from(parse_html_integer(value)?).ok()
 }

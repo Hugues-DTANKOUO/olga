@@ -2,10 +2,20 @@
 
 use crate::model::{DocumentNode, NodeKind};
 
+/// Widest padding applied to a column. Beyond it, aligning the other rows
+/// costs more than it helps the reader.
+const MAX_COLUMN_WIDTH: usize = 120;
+
+/// Empty slots tolerated per real cell before rows are no longer aligned.
+const MAX_SLOTS_PER_CELL: usize = 32;
+
 /// The cells of a table node as rows of equal length, without the columns in
 /// which no cell starts: wide merged cells would otherwise add empty ones.
+///
+/// Rows that hardly share any column hold only their own cells, except the
+/// first which is always complete.
 pub(super) fn table_rows(table: &DocumentNode) -> Vec<Vec<&str>> {
-    let rows: Vec<Vec<(u32, &str)>> = table
+    let mut rows: Vec<Vec<(u32, &str)>> = table
         .children
         .iter()
         .filter(|row| matches!(row.kind, NodeKind::TableRow))
@@ -21,8 +31,21 @@ pub(super) fn table_rows(table: &DocumentNode) -> Vec<Vec<&str>> {
         .collect();
 
     let mut columns: Vec<u32> = rows.iter().flatten().map(|(col, _)| *col).collect();
+    let budget = columns.len().saturating_mul(MAX_SLOTS_PER_CELL).max(4096);
     columns.sort_unstable();
     columns.dedup();
+
+    if rows.len().saturating_mul(columns.len()) > budget {
+        let width = rows.iter().map(Vec::len).max().unwrap_or_default();
+        let mut rows: Vec<Vec<&str>> = rows
+            .iter_mut()
+            .map(|cells| cells.drain(..).map(|(_, text)| text).collect())
+            .collect();
+        if let Some(first) = rows.first_mut() {
+            first.resize(width, "");
+        }
+        return rows;
+    }
 
     rows.into_iter()
         .map(|cells| {
@@ -42,22 +65,26 @@ pub(super) fn column_widths<S: AsRef<str>>(rows: &[Vec<S>]) -> Vec<usize> {
     let mut widths = vec![3; rows.first().map_or(0, Vec::len)];
     for row in rows {
         for (width, cell) in widths.iter_mut().zip(row) {
-            *width = (*width).max(cell.as_ref().chars().count());
+            *width = (*width)
+                .max(cell.as_ref().chars().count())
+                .min(MAX_COLUMN_WIDTH);
         }
     }
     widths
 }
 
-/// The items of a list with their depth and their rank among their siblings.
-pub(super) fn list_items(list: &DocumentNode) -> impl Iterator<Item = (usize, u32, &str)> {
-    let mut ranks: Vec<u32> = Vec::new();
+/// The items of a list with their depth and their number: the one given by the
+/// source, or their rank among their siblings.
+pub(super) fn list_items(list: &DocumentNode) -> impl Iterator<Item = (usize, i32, &str)> {
+    let mut ranks: Vec<i32> = Vec::new();
     list.children.iter().filter_map(move |item| {
         let NodeKind::ListItem { text } = &item.kind else {
             return None;
         };
         let depth = item_depth(item);
         ranks.resize(depth + 1, 0);
-        ranks[depth] += 1;
+        let number = item.metadata.get("number").and_then(|n| n.parse().ok());
+        ranks[depth] = number.unwrap_or(ranks[depth].saturating_add(1));
         Some((depth, ranks[depth], text.as_str()))
     })
 }

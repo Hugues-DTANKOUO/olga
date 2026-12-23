@@ -85,6 +85,7 @@ pub(crate) fn apply_link_annotations(
             prim.hints.push(SemanticHint {
                 kind: HintKind::Link {
                     url: annot.url.clone(),
+                    text: None,
                 },
                 confidence: 0.95,
                 source: HintSource::FormatDerived,

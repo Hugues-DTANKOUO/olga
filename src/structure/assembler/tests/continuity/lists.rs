@@ -16,6 +16,7 @@ fn list_survives_page_boundary_with_hints() {
                     depth: 0,
                     ordered: true,
                     list_group: None,
+                    number: None,
                 },
             ),
             hinted(
@@ -24,6 +25,7 @@ fn list_survives_page_boundary_with_hints() {
                     depth: 0,
                     ordered: true,
                     list_group: None,
+                    number: None,
                 },
             ),
         ],
@@ -37,6 +39,7 @@ fn list_survives_page_boundary_with_hints() {
                 depth: 0,
                 ordered: true,
                 list_group: None,
+                number: None,
             },
         )],
     ));
@@ -65,6 +68,7 @@ fn list_closes_when_next_page_has_no_list() {
                 depth: 0,
                 ordered: false,
                 list_group: None,
+                number: None,
             },
         )],
     ));

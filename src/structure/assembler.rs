@@ -54,7 +54,10 @@ use crate::model::{BoundingBox, DocumentNode, NodeKind, Primitive};
 
 use super::types::{PageFlush, StructureConfig};
 
-use self::types::{OpenList, OpenSection, OpenTable, PrimaryRole, TextAccumulator, TextBlockKind};
+use self::types::{
+    CellSpec, ListItemSpec, OpenList, OpenSection, OpenTable, PrimaryRole, TextAccumulator,
+    TextBlockKind,
+};
 
 mod artifacts;
 mod classify;
@@ -90,7 +93,9 @@ pub struct Assembler {
     output: Vec<DocumentNode>,
     section_stack: Vec<OpenSection>,
     text_acc: Option<TextAccumulator>,
-    open_table: Option<OpenTable>,
+    /// Tables being filled, in order of appearance. Several are open at once
+    /// when tables nest or sit side by side.
+    open_tables: Vec<OpenTable>,
     open_list: Option<OpenList>,
     artifacts: Vec<DocumentNode>,
     warnings: Vec<Warning>,
@@ -106,7 +111,7 @@ impl Assembler {
             output: Vec::new(),
             section_stack: Vec::new(),
             text_acc: None,
-            open_table: None,
+            open_tables: Vec::new(),
             open_list: None,
             artifacts: Vec::new(),
             warnings: Vec::new(),
@@ -203,7 +208,7 @@ impl Assembler {
     /// Close all open objects and produce the final document tree.
     pub fn finish(mut self) -> AssemblyResult {
         self.flush_text_acc();
-        self.close_table();
+        self.close_tables();
         self.close_list();
 
         let unclosed_count = self.section_stack.len();
@@ -260,14 +265,14 @@ impl Assembler {
         match role {
             PrimaryRole::SectionStart { title } => {
                 self.flush_text_acc();
-                self.close_table();
+                self.close_tables();
                 self.close_list();
                 let level = self.infer_section_level();
                 self.open_section(level, title.clone(), page);
             }
             PrimaryRole::SectionEnd => {
                 self.flush_text_acc();
-                self.close_table();
+                self.close_tables();
                 self.close_list();
                 if self.section_stack.is_empty() {
                     self.warnings.push(Warning {
@@ -280,13 +285,13 @@ impl Assembler {
                 }
             }
             PrimaryRole::Heading { level, confidence } => {
-                self.close_table();
+                self.close_tables();
                 self.close_list();
                 self.accumulate_text(prim, page, TextBlockKind::Heading(level), confidence);
             }
             PrimaryRole::Paragraph { confidence } => {
                 self.flush_text_acc();
-                self.close_table();
+                self.close_tables();
                 self.close_list();
                 self.accumulate_text(prim, page, TextBlockKind::Paragraph, confidence);
             }
@@ -300,20 +305,25 @@ impl Assembler {
             } => {
                 self.flush_text_acc();
                 self.close_list();
-                if row == 0
+                let table_id = prim.table_id();
+                if table_id.is_none()
+                    && row == 0
                     && col == 0
-                    && let Some(ref existing) = self.open_table
+                    && self.open_table(None).is_some_and(|table| {
+                        table.cells.get(&0).is_some_and(|r| r.contains_key(&0))
+                            && !table.repeated_header_pages.contains(&page)
+                    })
                 {
-                    let is_repeated_header = existing.repeated_header_pages.contains(&page);
-                    let cell_zero_exists =
-                        existing.cells.get(&0).is_some_and(|r| r.contains_key(&0));
-                    if cell_zero_exists && !is_repeated_header {
-                        self.close_table();
-                    }
+                    self.close_tables();
                 }
-                self.route_to_table(
-                    prim, page, row, col, rowspan, colspan, is_header, confidence,
-                );
+                let cell = CellSpec {
+                    row,
+                    col,
+                    rowspan,
+                    colspan,
+                    is_header,
+                };
+                self.route_to_table(prim, page, table_id, cell, confidence);
             }
             PrimaryRole::TableCellContinuation {
                 row,
@@ -324,25 +334,36 @@ impl Assembler {
             } => {
                 self.flush_text_acc();
                 self.close_list();
-                let base = if let Some(ref mut table) = self.open_table {
+                let table_id = prim.table_id();
+                let base = self.open_table(table_id).map_or(0, |table| {
                     *table
                         .continuation_row_base
-                        .get_or_insert_with(|| table.cells.keys().last().copied().unwrap_or(0) + 1)
-                } else {
-                    0
+                        .get_or_insert_with(|| table.cells.keys().last().map_or(0, |last| last + 1))
+                });
+                let cell = CellSpec {
+                    row: row.saturating_add(base),
+                    col,
+                    rowspan,
+                    colspan,
+                    is_header: false,
                 };
-                let offset_row = row + base;
-                self.route_to_table(
-                    prim, page, offset_row, col, rowspan, colspan, false, confidence,
-                );
+                self.route_to_table(prim, page, table_id, cell, confidence);
             }
             PrimaryRole::ContainedInTable {
                 row,
                 col,
                 confidence,
             } => {
-                if self.open_table.is_some() {
-                    self.route_to_table(prim, page, row, col, 1, 1, false, confidence);
+                let table_id = prim.table_id();
+                if self.open_table(table_id).is_some() {
+                    let cell = CellSpec {
+                        row,
+                        col,
+                        rowspan: 1,
+                        colspan: 1,
+                        is_header: false,
+                    };
+                    self.route_to_table(prim, page, table_id, cell, confidence);
                 } else {
                     self.accumulate_text(prim, page, TextBlockKind::Paragraph, confidence);
                 }
@@ -352,10 +373,17 @@ impl Assembler {
                 ordered,
                 confidence,
                 list_group,
+                number,
             } => {
                 self.flush_text_acc();
-                self.close_table();
-                self.route_to_list(prim, page, depth, ordered, confidence, list_group);
+                self.close_tables();
+                let item = ListItemSpec {
+                    depth,
+                    ordered,
+                    group: list_group,
+                    number,
+                };
+                self.route_to_list(prim, page, item, confidence);
             }
             PrimaryRole::PageHeader { confidence } => {
                 self.flush_text_acc();
@@ -366,12 +394,12 @@ impl Assembler {
                 self.handle_artifact(prim, page, false, confidence);
             }
             PrimaryRole::CodeBlock { confidence } => {
-                self.close_table();
+                self.close_tables();
                 self.close_list();
                 self.accumulate_text(prim, page, TextBlockKind::CodeBlock, confidence);
             }
             PrimaryRole::BlockQuote { confidence } => {
-                self.close_table();
+                self.close_tables();
                 self.close_list();
                 self.accumulate_text(prim, page, TextBlockKind::BlockQuote, confidence);
             }
@@ -393,13 +421,13 @@ impl Assembler {
                 self.emit_node(node);
             }
             PrimaryRole::DocumentTitle => {
-                self.close_table();
+                self.close_tables();
                 self.close_list();
                 self.accumulate_text(prim, page, TextBlockKind::Heading(1), 1.0);
             }
             PrimaryRole::Sidebar { confidence } => {
                 self.flush_text_acc();
-                self.close_table();
+                self.close_tables();
                 self.close_list();
                 let text = Self::text_of(prim);
                 if !text.is_empty() {
@@ -419,7 +447,7 @@ impl Assembler {
             }
             PrimaryRole::ImageBare => {
                 self.flush_text_acc();
-                self.close_table();
+                self.close_tables();
                 self.close_list();
                 self.emit_image_node(prim, page);
             }
@@ -427,7 +455,7 @@ impl Assembler {
                 self.flush_text_acc();
             }
             PrimaryRole::TextBare => {
-                self.close_table();
+                self.close_tables();
                 self.close_list();
                 self.accumulate_text(prim, page, TextBlockKind::Paragraph, 1.0);
             }

@@ -91,6 +91,7 @@ fn serialize_roundtrip_hint_kinds() {
             depth: 2,
             ordered: true,
             list_group: None,
+            number: None,
         },
         HintKind::TableCell {
             row: 1,
@@ -109,11 +110,13 @@ fn serialize_roundtrip_hint_kinds() {
             depth: 2,
         },
         HintKind::TableHeader {
+            row: 0,
             col: 0,
             rowspan: 1,
             colspan: 1,
         },
         HintKind::TableHeader {
+            row: 0,
             col: 1,
             rowspan: 1,
             colspan: 2,
@@ -128,6 +131,11 @@ fn serialize_roundtrip_hint_kinds() {
         HintKind::Sidebar,
         HintKind::Link {
             url: "https://example.com".to_string(),
+            text: None,
+        },
+        HintKind::Link {
+            url: "https://example.com".to_string(),
+            text: Some("the terms".to_string()),
         },
         HintKind::ExpandedText {
             text: "Portable Document Format".to_string(),

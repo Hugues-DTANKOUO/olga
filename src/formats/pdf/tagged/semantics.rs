@@ -49,6 +49,7 @@ pub(super) fn allocate_cell_context(
     table_state: Option<&mut TableState>,
 ) -> Option<TableCellContext> {
     let table_state = table_state?;
+    let table = table_state.id;
     let row_state = table_state.current_row.as_mut()?;
     let colspan = attr_u32(&elem.attributes, "ColSpan").max(1);
     let rowspan = attr_u32(&elem.attributes, "RowSpan").max(1);
@@ -56,6 +57,7 @@ pub(super) fn allocate_cell_context(
     row_state.next_col = row_state.next_col.saturating_add(colspan);
 
     Some(TableCellContext {
+        table,
         row: row_state.row,
         col,
         rowspan,
@@ -129,7 +131,7 @@ pub(super) fn link_hint_for(elem: &StructElem) -> Option<SemanticHint> {
     }
 
     extract_link_target_from_attributes(&elem.attributes)
-        .map(|url| SemanticHint::from_format(HintKind::Link { url }))
+        .map(|url| SemanticHint::from_format(HintKind::Link { url, text: None }))
 }
 
 pub(super) fn image_alt_text_for(elem: &StructElem) -> Option<String> {
@@ -185,8 +187,12 @@ fn active_hints(state: &TraversalState) -> Vec<SemanticHint> {
     let mut hints = Vec::new();
 
     if let Some(cell) = state.active_cell {
+        hints.push(SemanticHint::from_format(HintKind::InTable {
+            id: cell.table,
+        }));
         hints.push(if cell.is_header {
             SemanticHint::from_format(HintKind::TableHeader {
+                row: cell.row,
                 col: cell.col,
                 rowspan: cell.rowspan,
                 colspan: cell.colspan,
@@ -206,6 +212,7 @@ fn active_hints(state: &TraversalState) -> Vec<SemanticHint> {
             depth: list_item.depth,
             ordered: list_item.ordered,
             list_group: None,
+            number: None,
         };
         hints.push(if list_item.ordered_observed {
             SemanticHint::from_format(hint_kind)
@@ -245,6 +252,7 @@ fn source_role_hint(source_role: Option<&str>) -> Option<SemanticHint> {
                 depth: 0,
                 ordered: false,
                 list_group: None,
+                number: None,
             },
             0.7,
             "tagged-pdf-role-inference",

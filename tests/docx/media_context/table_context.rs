@@ -144,7 +144,7 @@ fn decode_table_cell_hyperlinked_image_preserves_alt_text_and_link_hint() {
     assert!(image.hints.iter().any(|hint| {
         matches!(
             hint.kind,
-            HintKind::Link { ref url } if url == "https://example.com/logo"
+            HintKind::Link { ref url, .. } if url == "https://example.com/logo"
         )
     }));
     match &image.kind {

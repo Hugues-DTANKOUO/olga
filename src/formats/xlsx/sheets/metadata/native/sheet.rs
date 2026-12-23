@@ -1,11 +1,10 @@
 use std::collections::HashMap;
-use std::io::Cursor;
 
 use quick_xml::events::Event;
 use quick_xml::reader::Reader as XmlReader;
 
 use crate::error::{Warning, WarningKind};
-use crate::formats::package::decode_xml;
+use crate::formats::package::Package;
 use crate::formats::xml_utils::{attr_value, local_name};
 
 use crate::formats::xlsx::sheets::PendingSheetHyperlink;
@@ -20,18 +19,18 @@ use super::super::relationships::{
 use super::table::parse_table_xml;
 
 pub(in super::super::super) fn parse_sheet_native_metadata(
-    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    archive: &mut Package<'_>,
+    workbook_path: &str,
     sheet_name: &str,
     sheet_path: &str,
-    xml: &[u8],
+    xml: &str,
     page: u32,
     warnings: &mut Vec<Warning>,
 ) -> SheetNativeMetadata {
     let mut metadata = SheetNativeMetadata::default();
     let mut table_relationship_ids = Vec::new();
     let mut pending_hyperlinks = Vec::new();
-    let xml = decode_xml(xml);
-    let mut reader = XmlReader::from_str(&xml);
+    let mut reader = XmlReader::from_str(xml);
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
 
@@ -144,6 +143,7 @@ pub(in super::super::super) fn parse_sheet_native_metadata(
     if let Some(rels_xml) = rels_xml.as_deref() {
         enrich_sheet_comments(
             archive,
+            workbook_path,
             sheet_name,
             sheet_path,
             rels_xml,
@@ -157,10 +157,8 @@ pub(in super::super::super) fn parse_sheet_native_metadata(
         return metadata;
     }
 
-    let rels_xml = match rels_xml {
-        Some(xml) => xml,
-        None => return metadata,
-    };
+    // A link to a place in the workbook needs no relationship.
+    let rels_xml = rels_xml.unwrap_or_default();
 
     let rel_targets = match parse_relationship_targets(&rels_xml, Some("table")) {
         Ok(targets) => targets,

@@ -172,7 +172,7 @@ fn links_inside_text_are_reported_on_it() {
         assert!(
             has_hint(find(&result.primitives, text), |hint| matches!(
                 hint,
-                HintKind::Link { url } if url == target
+                HintKind::Link { url, .. } if url == target
             )),
             "{text} should link to {target}"
         );
@@ -245,17 +245,23 @@ fn an_image_in_a_cell_belongs_to_that_cell() {
     assert_eq!(found[0].0.as_deref(), Some("Only"));
     assert!(matches!(
         found[0].1[..],
-        [HintKind::TableCell {
-            row: 0,
-            col: 1,
-            colspan: 2,
-            ..
-        }]
+        [
+            HintKind::TableCell {
+                row: 0,
+                col: 1,
+                colspan: 2,
+                ..
+            },
+            HintKind::InTable { .. }
+        ]
     ));
     assert_eq!(found[1].0.as_deref(), Some("With"));
     assert!(matches!(
         found[1].1[..],
-        [HintKind::ContainedInTableCell { row: 1, col: 0, .. }]
+        [
+            HintKind::ContainedInTableCell { row: 1, col: 0, .. },
+            HintKind::InTable { .. }
+        ]
     ));
 }
 
@@ -417,4 +423,88 @@ fn wide_merged_cells_add_no_empty_columns() {
         markdown("<table><tr><td colspan=500>Title</td></tr><tr><td>a</td><td>b</td></tr></table>"),
         "| Title |     |\n| ----- | --- |\n| a     | b   |"
     );
+}
+
+#[test]
+fn each_link_of_a_paragraph_is_reported_with_its_own_words() {
+    let doc = Document::open_bytes(
+        b"<p>See <a href='https://a.org'>the terms</a> and <a href='https://b.org'>our <b>policy</b></a>.</p>\
+          <p><a href='https://c.org'>Contact</a></p>"
+            .to_vec(),
+        Some(Format::Html),
+    )
+    .expect("open");
+    let links: Vec<(String, String)> = doc
+        .links()
+        .into_iter()
+        .map(|link| (link.text, link.url))
+        .collect();
+    assert_eq!(
+        links,
+        [
+            ("the terms".to_string(), "https://a.org".to_string()),
+            ("our policy".to_string(), "https://b.org".to_string()),
+            ("Contact".to_string(), "https://c.org".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn header_cells_keep_their_row() {
+    assert_eq!(
+        markdown(
+            "<table><tr><th>Name</th><td>Dupont</td></tr><tr><th>Age</th><td>42</td></tr>\
+             <tr><th>City</th><td>Paris</td></tr></table>"
+        ),
+        "| Name | Dupont |\n| ---- | ------ |\n| Age  | 42     |\n| City | Paris  |"
+    );
+    assert_eq!(
+        markdown(
+            "<table><thead><tr><th>G1</th><th>G2</th></tr><tr><th>s1</th><th>s2</th></tr></thead>\
+             <tr><td>1</td><td>2</td></tr></table>"
+        ),
+        "| G1  | G2  |\n| --- | --- |\n| s1  | s2  |\n| 1   | 2   |"
+    );
+}
+
+#[test]
+fn tables_that_follow_each_other_or_nest_stay_apart() {
+    assert_eq!(
+        markdown(
+            "<table><tr><td></td><td>a</td></tr></table>\
+             <table><tr><td>b</td><td><table><tr><td>in</td></tr></table></td></tr><tr><td>c</td></tr></table>"
+        ),
+        "| a   |\n| --- |\n\n| b   |\n| --- |\n| c   |\n\n| in  |\n| --- |"
+    );
+}
+
+#[test]
+fn list_items_keep_the_numbers_of_the_source() {
+    assert_eq!(
+        markdown(
+            "<ol start=5><li>five<ul><li>x</li></ul></li><li>six</li><li value=9>nine</li><li>ten</li></ol>\
+             <ol><li>one</li></ol><ol reversed><li>b</li><li>a</li></ol>"
+        ),
+        "5. five\n    - x\n6. six\n9. nine\n10. ten\n\n1. one\n\n2. b\n1. a"
+    );
+}
+
+#[test]
+fn a_huge_cell_does_not_widen_the_other_rows() {
+    let long = "x".repeat(100_000);
+    let html = format!(
+        "<table><tr><td>{long}</td></tr>{}</table>",
+        "<tr><td>a</td></tr>".repeat(200)
+    );
+    assert!(markdown(&html).len() < 200_000);
+}
+
+#[test]
+fn rows_that_share_no_column_do_not_multiply() {
+    let rows: String = (1..=1_000)
+        .map(|span| format!("<tr><td colspan={span}>a</td><td>b{span}</td></tr>"))
+        .collect();
+    let rendered = markdown(&format!("<table>{rows}</table>"));
+    assert!(rendered.len() < 100_000, "{}", rendered.len());
+    assert!(rendered.contains("b1000"));
 }

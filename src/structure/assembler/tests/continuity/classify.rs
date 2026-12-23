@@ -38,6 +38,7 @@ fn classify_prefers_list_item_over_paragraph() {
         depth: 0,
         ordered: false,
         list_group: None,
+        number: None,
     }));
 
     let role = Assembler::classify(&p);

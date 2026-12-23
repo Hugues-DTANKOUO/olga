@@ -23,7 +23,7 @@ impl Assembler {
         page: u32,
     ) {
         self.flush_text_acc();
-        self.close_table();
+        self.close_tables();
         self.close_list();
 
         let spans: Vec<crate::model::InlineSpan> = line
@@ -66,7 +66,7 @@ impl Assembler {
         page: u32,
     ) {
         self.flush_text_acc();
-        self.close_table();
+        self.close_tables();
         self.close_list();
 
         if has_wide_gap(&line.spans, 0.10) {

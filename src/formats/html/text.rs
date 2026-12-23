@@ -44,6 +44,14 @@ pub(super) struct TextCollector {
     has_text_outside_links: bool,
 }
 
+/// A link in a finished text.
+#[derive(Debug, Clone)]
+pub(super) struct TextLink {
+    pub url: Rc<str>,
+    /// The words it is set on, `None` for the whole text.
+    pub text: Option<String>,
+}
+
 /// The finished content of a block.
 #[derive(Debug)]
 pub(super) struct CollectedText {
@@ -170,9 +178,20 @@ impl TextCollector {
 }
 
 impl CollectedText {
-    pub fn into_text(self) -> (String, Vec<Rc<str>>) {
-        let urls = self.links.into_iter().map(|span| span.link.url).collect();
-        (normalize(self.text), urls)
+    pub fn into_text(self) -> (String, Vec<TextLink>) {
+        let Self { text, links, .. } = self;
+        let whole = text.trim();
+        let links = links
+            .into_iter()
+            .filter_map(|span| {
+                let label = text[span.start..span.end].trim();
+                (!label.is_empty()).then(|| TextLink {
+                    url: span.link.url,
+                    text: (label != whole).then(|| normalize(label.to_string())),
+                })
+            })
+            .collect();
+        (normalize(text), links)
     }
 
     pub fn into_links(self) -> impl Iterator<Item = (String, Rc<str>)> {
