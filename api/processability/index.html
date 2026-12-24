@@ -16,14 +16,14 @@
         <link rel="prev" href="../page/">
       
       
-        <link rel="next" href="../payloads/">
+        <link rel="next" href="../compression/">
       
       
         
       
       
       <link rel="icon" href="../../assets/images/favicon.png">
-      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.7.6">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.7.7">
     
     
       
@@ -31,7 +31,7 @@
       
     
     
-      <link rel="stylesheet" href="../../assets/stylesheets/main.484c7ddc.min.css">
+      <link rel="stylesheet" href="../../assets/stylesheets/main.ec1eaa64.min.css">
       
         
         <link rel="stylesheet" href="../../assets/stylesheets/palette.ab4e12ef.min.css">
@@ -488,6 +488,8 @@
       
         
       
+        
+      
     
     
     
@@ -798,6 +800,34 @@
   
 </nav>
       
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../compression/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Compression
+  
+
+    
+  </span>
+  
+  
+
+      </a>
     </li>
   
 
@@ -1341,18 +1371,18 @@ pipeline starts spending money — whether the document actually
 carries native, extractable text, and how cleanly Olga can process
 it. It distinguishes <em>blockers</em> (issues that stop processing outright
 — most commonly <code>EmptyContent</code> on scanned PDFs that need OCR
-upstream, plus <code>Encrypted</code> and <code>DecodeFailed</code>) from
+upstream, plus <code>DecodeFailed</code>) from
 <em>degradations</em> (issues that still allow processing but reduce
 fidelity).</p>
 
 
 <details class="example" open>
   <summary>Example</summary>
-  <div class="highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">report</span> <span class="o">=</span> <span class="n">doc</span><span class="o">.</span><span class="n">processability</span><span class="p">()</span>
-<a id="__codelineno-0-2" name="__codelineno-0-2" href="#__codelineno-0-2"></a><span class="n">report</span><span class="o">.</span><span class="n">health</span>              <span class="c1"># -&gt; &#39;degraded&#39;</span>
-<a id="__codelineno-0-3" name="__codelineno-0-3" href="#__codelineno-0-3"></a><span class="n">report</span><span class="o">.</span><span class="n">is_processable</span>      <span class="c1"># -&gt; True</span>
-<a id="__codelineno-0-4" name="__codelineno-0-4" href="#__codelineno-0-4"></a><span class="p">[</span><span class="n">i</span><span class="p">[</span><span class="s2">&quot;kind&quot;</span><span class="p">]</span> <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="n">report</span><span class="o">.</span><span class="n">degradations</span><span class="p">]</span>
-<a id="__codelineno-0-5" name="__codelineno-0-5" href="#__codelineno-0-5"></a><span class="c1"># -&gt; HeuristicStructure, PartialExtraction</span>
+  <div class="highlight"><pre><span></span><code><a id="olgadoc.Processability--__codelineno-0-1" name="olgadoc.Processability--__codelineno-0-1" href="#olgadoc.Processability--__codelineno-0-1"></a><span class="n">report</span> <span class="o">=</span> <span class="n">doc</span><span class="o">.</span><span class="n">processability</span><span class="p">()</span>
+<a id="olgadoc.Processability--__codelineno-0-2" name="olgadoc.Processability--__codelineno-0-2" href="#olgadoc.Processability--__codelineno-0-2"></a><span class="n">report</span><span class="o">.</span><span class="n">health</span>              <span class="c1"># -&gt; 'degraded'</span>
+<a id="olgadoc.Processability--__codelineno-0-3" name="olgadoc.Processability--__codelineno-0-3" href="#olgadoc.Processability--__codelineno-0-3"></a><span class="n">report</span><span class="o">.</span><span class="n">is_processable</span>      <span class="c1"># -&gt; True</span>
+<a id="olgadoc.Processability--__codelineno-0-4" name="olgadoc.Processability--__codelineno-0-4" href="#olgadoc.Processability--__codelineno-0-4"></a><span class="p">[</span><span class="n">i</span><span class="p">[</span><span class="s2">"kind"</span><span class="p">]</span> <span class="k">for</span> <span class="n">i</span> <span class="ow">in</span> <span class="n">report</span><span class="o">.</span><span class="n">degradations</span><span class="p">]</span>
+<a id="olgadoc.Processability--__codelineno-0-5" name="olgadoc.Processability--__codelineno-0-5" href="#olgadoc.Processability--__codelineno-0-5"></a><span class="c1"># -&gt; HeuristicStructure, PartialExtraction</span>
 </code></pre></div>
 </details>
 
@@ -1944,7 +1974,7 @@ fidelity).</p>
       <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["navigation.tabs", "navigation.sections", "navigation.indexes", "navigation.top", "search.highlight", "content.code.copy"], "search": "../../assets/javascripts/workers/search.2c215733.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
     
     
-      <script src="../../assets/javascripts/bundle.79ae519e.min.js"></script>
+      <script src="../../assets/javascripts/bundle.d7400e89.min.js"></script>
       
     
   </body>

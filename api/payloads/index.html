@@ -13,7 +13,7 @@
         <link rel="canonical" href="https://hugues-dtankouo.github.io/olga/api/payloads/">
       
       
-        <link rel="prev" href="../processability/">
+        <link rel="prev" href="../compression/">
       
       
         <link rel="next" href="../json_tree/">
@@ -23,7 +23,7 @@
       
       
       <link rel="icon" href="../../assets/images/favicon.png">
-      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.7.6">
+      <meta name="generator" content="mkdocs-1.6.1, mkdocs-material-9.7.7">
     
     
       
@@ -31,7 +31,7 @@
       
     
     
-      <link rel="stylesheet" href="../../assets/stylesheets/main.484c7ddc.min.css">
+      <link rel="stylesheet" href="../../assets/stylesheets/main.ec1eaa64.min.css">
       
         
         <link rel="stylesheet" href="../../assets/stylesheets/palette.ab4e12ef.min.css">
@@ -488,6 +488,8 @@
       
         
       
+        
+      
     
     
     
@@ -616,6 +618,34 @@
     
   
     Processability
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../compression/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Compression
   
 
     
@@ -1571,7 +1601,10 @@ for <code>mypy --strict</code> consumers.</p>
 
 
 
-        <p>Axis-aligned bounding box in page coordinates (points).</p>
+        <p>Axis-aligned bounding box as fractions of the displayed page (0 to 1).</p>
+<p><code>(0, 0)</code> is the top-left corner of the page as a reader sees it, after
+rotation. Multiply by <code>width_pt</code> and <code>height_pt</code> of
+:attr:<code>Page.dimensions</code> to get points.</p>
 
 
 
@@ -2003,7 +2036,7 @@ the source format does not carry alt text.</p>
   </span>
 
 <a href="#olgadoc.HealthLabel" class="headerlink" title="Permanent link">&para;</a></h2>
-<div class="doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">HealthLabel</span> <span class="o">=</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s1">&#39;ok&#39;</span><span class="p">,</span> <span class="s1">&#39;degraded&#39;</span><span class="p">,</span> <span class="s1">&#39;blocked&#39;</span><span class="p">]</span>
+<div class="doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">HealthLabel</span> <span class="o">=</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s1">'ok'</span><span class="p">,</span> <span class="s1">'degraded'</span><span class="p">,</span> <span class="s1">'blocked'</span><span class="p">]</span>
 </code></pre></div>
 
     <div class="doc doc-contents first">
@@ -2025,7 +2058,7 @@ the source format does not carry alt text.</p>
   </span>
 
 <a href="#olgadoc.HealthIssueKind" class="headerlink" title="Permanent link">&para;</a></h2>
-<div class="doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">HealthIssueKind</span> <span class="o">=</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s1">&#39;Encrypted&#39;</span><span class="p">,</span> <span class="s1">&#39;EmptyContent&#39;</span><span class="p">,</span> <span class="s1">&#39;DecodeFailed&#39;</span><span class="p">,</span> <span class="s1">&#39;ApproximatePagination&#39;</span><span class="p">,</span> <span class="s1">&#39;HeuristicStructure&#39;</span><span class="p">,</span> <span class="s1">&#39;PartialExtraction&#39;</span><span class="p">,</span> <span class="s1">&#39;MissingPart&#39;</span><span class="p">,</span> <span class="s1">&#39;UnresolvedStyle&#39;</span><span class="p">,</span> <span class="s1">&#39;UnresolvedRelationship&#39;</span><span class="p">,</span> <span class="s1">&#39;MissingMedia&#39;</span><span class="p">,</span> <span class="s1">&#39;TruncatedContent&#39;</span><span class="p">,</span> <span class="s1">&#39;MalformedContent&#39;</span><span class="p">,</span> <span class="s1">&#39;FilteredArtifact&#39;</span><span class="p">,</span> <span class="s1">&#39;SuspectedArtifact&#39;</span><span class="p">,</span> <span class="s1">&#39;OtherWarnings&#39;</span><span class="p">]</span>
+<div class="doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">HealthIssueKind</span> <span class="o">=</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s1">'EmptyContent'</span><span class="p">,</span> <span class="s1">'DecodeFailed'</span><span class="p">,</span> <span class="s1">'ApproximatePagination'</span><span class="p">,</span> <span class="s1">'HeuristicStructure'</span><span class="p">,</span> <span class="s1">'PartialExtraction'</span><span class="p">,</span> <span class="s1">'MissingPart'</span><span class="p">,</span> <span class="s1">'UnresolvedStyle'</span><span class="p">,</span> <span class="s1">'UnresolvedRelationship'</span><span class="p">,</span> <span class="s1">'MissingMedia'</span><span class="p">,</span> <span class="s1">'TruncatedContent'</span><span class="p">,</span> <span class="s1">'MalformedContent'</span><span class="p">,</span> <span class="s1">'FilteredArtifact'</span><span class="p">,</span> <span class="s1">'SuspectedArtifact'</span><span class="p">,</span> <span class="s1">'OtherWarnings'</span><span class="p">]</span>
 </code></pre></div>
 
     <div class="doc doc-contents first">
@@ -2262,7 +2295,7 @@ the source format does not carry alt text.</p>
   </span>
 
 <a href="#olgadoc.FormatName" class="headerlink" title="Permanent link">&para;</a></h2>
-<div class="doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">FormatName</span> <span class="o">=</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s1">&#39;PDF&#39;</span><span class="p">,</span> <span class="s1">&#39;DOCX&#39;</span><span class="p">,</span> <span class="s1">&#39;XLSX&#39;</span><span class="p">,</span> <span class="s1">&#39;HTML&#39;</span><span class="p">]</span>
+<div class="doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">FormatName</span> <span class="o">=</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s1">'PDF'</span><span class="p">,</span> <span class="s1">'DOCX'</span><span class="p">,</span> <span class="s1">'XLSX'</span><span class="p">,</span> <span class="s1">'HTML'</span><span class="p">]</span>
 </code></pre></div>
 
     <div class="doc doc-contents first">
@@ -2284,7 +2317,7 @@ the source format does not carry alt text.</p>
   </span>
 
 <a href="#olgadoc.FormatHint" class="headerlink" title="Permanent link">&para;</a></h2>
-<div class="doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">FormatHint</span> <span class="o">=</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s1">&#39;pdf&#39;</span><span class="p">,</span> <span class="s1">&#39;docx&#39;</span><span class="p">,</span> <span class="s1">&#39;docm&#39;</span><span class="p">,</span> <span class="s1">&#39;xlsx&#39;</span><span class="p">,</span> <span class="s1">&#39;xls&#39;</span><span class="p">,</span> <span class="s1">&#39;html&#39;</span><span class="p">,</span> <span class="s1">&#39;htm&#39;</span><span class="p">]</span>
+<div class="doc-signature highlight"><pre><span></span><code><a id="__codelineno-0-1" name="__codelineno-0-1" href="#__codelineno-0-1"></a><span class="n">FormatHint</span> <span class="o">=</span> <span class="n"><span title="typing.Literal">Literal</span></span><span class="p">[</span><span class="s1">'pdf'</span><span class="p">,</span> <span class="s1">'docx'</span><span class="p">,</span> <span class="s1">'docm'</span><span class="p">,</span> <span class="s1">'xlsx'</span><span class="p">,</span> <span class="s1">'xls'</span><span class="p">,</span> <span class="s1">'html'</span><span class="p">,</span> <span class="s1">'htm'</span><span class="p">]</span>
 </code></pre></div>
 
     <div class="doc doc-contents first">
@@ -2350,7 +2383,7 @@ the source format does not carry alt text.</p>
       <script id="__config" type="application/json">{"annotate": null, "base": "../..", "features": ["navigation.tabs", "navigation.sections", "navigation.indexes", "navigation.top", "search.highlight", "content.code.copy"], "search": "../../assets/javascripts/workers/search.2c215733.min.js", "tags": null, "translations": {"clipboard.copied": "Copied to clipboard", "clipboard.copy": "Copy to clipboard", "search.result.more.one": "1 more on this page", "search.result.more.other": "# more on this page", "search.result.none": "No matching documents", "search.result.one": "1 matching document", "search.result.other": "# matching documents", "search.result.placeholder": "Type to start searching", "search.result.term.missing": "Missing", "select.version": "Select version"}, "version": null}</script>
     
     
-      <script src="../../assets/javascripts/bundle.79ae519e.min.js"></script>
+      <script src="../../assets/javascripts/bundle.d7400e89.min.js"></script>
       
     
   </body>
