@@ -84,6 +84,13 @@ impl<'a> Walk<'a> {
         mut state: State,
         depth: usize,
     ) -> Option<()> {
+        // Reading every operation of a page takes long. Most pages of text
+        // paint no image, nor any form that could.
+        let paints = content.windows(2).any(|name| name == b"Do")
+            && resources.is_some_and(|r| r.has(b"XObject"));
+        if !paints {
+            return Some(());
+        }
         let content = Content::decode(content).ok()?;
         self.budget = self.budget.checked_sub(content.operations.len())?;
         let mut saved = Vec::new();

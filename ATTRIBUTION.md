@@ -17,8 +17,9 @@ full machine-generated inventory can be produced with
 ## Direct dependencies — engine crate (`olga`)
 
 ### pdf_oxide
-- **License:** Apache-2.0 (verify at publish time)
-- **Source:** https://crates.io/crates/pdf_oxide
+- **License:** MIT OR Apache-2.0
+- **Copyright:** Yury Fedoseev
+- **Source:** https://github.com/yfedoseev/pdf_oxide
 - **Usage:** PDF parsing and low-level object access
 
 ### quick-xml
@@ -26,12 +27,6 @@ full machine-generated inventory can be produced with
 - **Copyright:** quick-xml contributors
 - **Source:** https://github.com/tafia/quick-xml
 - **Usage:** XML parsing for DOCX / OOXML processing
-
-### calamine
-- **License:** MIT
-- **Copyright:** calamine contributors
-- **Source:** https://github.com/tafia/calamine
-- **Usage:** XLSX spreadsheet reading
 
 ### scraper
 - **License:** ISC
@@ -50,6 +45,25 @@ full machine-generated inventory can be produced with
 - **License:** MIT
 - **Source:** https://github.com/zip-rs/zip2
 - **Usage:** OOXML (DOCX / XLSX) container reading
+
+### encoding_rs
+- **License:** (Apache-2.0 OR MIT) AND BSD-3-Clause
+- **Copyright:** Henri Sivonen and encoding_rs contributors
+- **Source:** https://github.com/hsivonen/encoding_rs
+- **Usage:** Character encodings of HTML documents
+
+### lopdf
+- **License:** MIT
+- **Copyright:** Junfeng Liu and lopdf contributors
+- **Source:** https://github.com/J-F-Liu/lopdf
+- **Usage:** Reading and writing PDF objects, for compression
+
+### zune-jpeg
+- **License:** MIT OR Apache-2.0 OR Zlib
+- **Copyright:** Caleb Etemesi and zune-image contributors
+- **Source:** https://github.com/etemesi254/zune-image
+- **Usage:** Decoding the JPEG images that Olga's own decoder leaves
+  aside, for compression
 
 ### serde + serde_json
 - **License:** MIT OR Apache-2.0
@@ -157,6 +171,17 @@ XLSX number-format test corpus only.
   narrowing of intersection candidates; a configurable
   `CellValidation` (Strict / Relaxed) dimension that pdfplumber does
   not expose.
+
+### libjpeg and mozjpeg — JPEG coding
+- **License:** IJG and BSD-3-Clause
+- **Copyright:** Independent JPEG Group; Mozilla and mozjpeg contributors
+- **Source:** https://ijg.org/ and https://github.com/mozilla/mozjpeg
+- **Relation to Olga:** `src/compress/jpeg_decode/` rounds as libjpeg does,
+  so that both give the same pixels. `src/compress/jpeg/` uses libjpeg's
+  quality scale, and mozjpeg's idea of choosing coefficients by what they
+  cost and what they bring.
+- **Olga's divergences:** both are independent Rust implementations, built
+  for scanned pages, where most blocks are blank paper.
 
 ### Apache POI — Excel number-format grammar
 - **License:** Apache-2.0

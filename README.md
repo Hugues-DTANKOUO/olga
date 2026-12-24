@@ -166,6 +166,10 @@ pure Rust. Three levels: `lossless`, `balanced` (default), `small`. With
 It works on the thread that calls it and never starts others on its own.
 `threads=4` compresses four images at once; the bytes are the same.
 
+On one thread of an Apple M4 Pro, a page scanned at 300 dpi takes
+**30 to 40 ms**, and 40 to 50 ms with a target size (64 pages, 49 MB of
+scans).
+
 ## CLI
 
 ```bash

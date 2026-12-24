@@ -1,12 +1,17 @@
 //! Reads the images of a document and finds each a smaller form.
 
-use lopdf::{Dictionary, Document, Object, Stream, dictionary};
+use std::cell::OnceCell;
 
-use super::jbig2::{self, Bitmap};
+use lopdf::{Dictionary, Document, Object, Stream};
+
+use super::bitmap::Bitmap;
+use super::jbig2;
 use super::jpeg::{self, Colors};
-use super::layers::{self, LayerSettings, Layers, Patch, SmallImage};
+use super::layers::{Analysis, LayerSettings, SmallImage};
 use super::placement::Placement;
 use super::raster::Raster;
+use super::replacement::{LayeredPage, Replacement, Stencils, jpeg_stream};
+use super::streams::{compressed_again, is_flate};
 
 /// Largest image that is decoded. An A0 poster at 200 dpi has 62 megapixels.
 const MAX_PIXELS: usize = 100_000_000;
@@ -19,36 +24,6 @@ pub(super) struct ImageSettings {
     /// Resolution of the text on layered pages.
     pub(super) ink_dpi: f64,
     pub(super) layers: LayerSettings,
-}
-
-/// The smaller form found for an image.
-#[derive(Debug, Clone)]
-pub(super) enum Replacement {
-    /// The same pixels, in a more compact coding.
-    Lossless(Stream),
-    Photo(Stream),
-    /// A form that paints the layers of a page, and the streams it uses.
-    Layered(Box<LayeredPage>),
-}
-
-/// The layers of a page, ready to be written.
-#[derive(Debug, Clone)]
-pub(super) struct LayeredPage {
-    paper: SmallImage,
-    ink: Stream,
-    ink_colors: SmallImage,
-    overprint: Option<(Stream, Vec<u8>)>,
-    patches: Vec<Patch>,
-    colorspace: Object,
-}
-
-impl Replacement {
-    pub(super) fn size(&self) -> usize {
-        match self {
-            Self::Lossless(stream) | Self::Photo(stream) => stream.content.len(),
-            Self::Layered(page) => page.size(),
-        }
-    }
 }
 
 /// Code a one-bit image without loss as JBIG2.
@@ -72,107 +47,272 @@ pub(super) fn recode_bits(document: &Document, stream: &Stream) -> Option<Replac
     let packed = stream
         .get_plain_content_with_limit(stride * height + 4096)
         .ok()?;
-    let rows = packed.get(..stride * height)?.chunks_exact(stride);
-    // In JBIG2 a set bit is black, which PDF reads as a sample of 0.
-    let pixels = rows
-        .flat_map(|row| (0..width).map(|x| 1 - (row[x / 8] >> (7 - x % 8) & 1)))
-        .collect();
-    let bitmap = Bitmap {
-        width,
-        height,
-        pixels,
-    };
+    let bitmap = Bitmap::from_samples(width, height, packed.get(..stride * height)?);
     let mut recoded = Stream::new(dict.clone(), jbig2::encode(&bitmap)).with_compression(false);
     recoded.dict.remove(b"DecodeParms");
     recoded.dict.set("Filter", "JBIG2Decode");
     (recoded.content.len() < stream.content.len()).then_some(Replacement::Lossless(recoded))
 }
 
-/// Store an image with the detail its size on the page calls for.
-pub(super) fn reduce(
-    document: &Document,
-    stream: &Stream,
-    placement: Placement,
-    can_layer: bool,
-    settings: &ImageSettings,
-) -> Option<Replacement> {
-    /// Changing pixels must be worth it.
-    const MAX_RATIO: f64 = 0.8;
-    let source = read_pixels(document, stream)?;
-    let colorspace = stream.dict.get(b"ColorSpace").ok()?;
-    let limit = (stream.content.len() as f64 * MAX_RATIO) as usize;
-    // A gray JPEG in place of a colour one needs a gray colour space, which
-    // is only known for the device one.
-    let (raster, colorspace) = match colorspace.as_name() {
-        Ok(b"DeviceRGB") => {
-            let raster = source.raster.into_gray_if_colorless();
-            let name: &[u8] = if raster.channels == 1 {
-                b"DeviceGray"
-            } else {
-                b"DeviceRGB"
-            };
-            (raster, Object::Name(name.to_vec()))
+/// An image that could take less room, known by its description only.
+#[derive(Debug, Clone)]
+pub(super) struct Candidate {
+    width: usize,
+    height: usize,
+    channels: usize,
+    dpi: (f64, f64),
+    /// Painted as a whole page, which layers may replace.
+    is_page: bool,
+}
+
+impl Candidate {
+    pub(super) fn new(
+        document: &Document,
+        stream: &Stream,
+        placement: Placement,
+        can_layer: bool,
+    ) -> Option<Self> {
+        let (width, height, channels) = describe(document, stream)?;
+        let dpi_x = width as f64 / placement.width;
+        let dpi_y = height as f64 / placement.height;
+        if !(dpi_x.is_finite() && dpi_y.is_finite()) {
+            return None;
         }
-        _ => (source.raster, colorspace.clone()),
-    };
-    let dpi_x = raster.width as f64 / placement.width;
-    let dpi_y = raster.height as f64 / placement.height;
-    if !(dpi_x.is_finite() && dpi_y.is_finite()) {
-        return None;
+        let is_large = placement.width * placement.height > 12.0;
+        let is_regular = (dpi_x / dpi_y - 1.0).abs() < 0.05;
+        Some(Self {
+            width,
+            height,
+            channels,
+            dpi: (dpi_x, dpi_y),
+            is_page: can_layer && is_large && is_regular && placement.opaque && dpi_x > 140.0,
+        })
     }
 
-    let photo = || {
-        if source.is_artwork {
+    pub(super) fn is_page(&self) -> bool {
+        self.is_page
+    }
+
+    pub(super) fn pixels(&self) -> usize {
+        self.width * self.height
+    }
+
+    /// Whether some smaller form may exist. When it cannot, the image does
+    /// not even have to be decoded.
+    pub(super) fn may_shrink(&self, stream: &Stream, settings: &ImageSettings) -> bool {
+        self.is_page
+            || self.reduced_size(settings.photo_dpi).is_some()
+            || !is_as_coarse(&stream.content, settings.photo_quality)
+    }
+
+    /// Size of the image at `target` dpi. `None` if it is already close to
+    /// it: resampling by a few percent softens the image and saves nothing.
+    fn reduced_size(&self, target: f64) -> Option<(usize, usize)> {
+        let scale_x = (target / self.dpi.0).min(1.0);
+        let scale_y = (target / self.dpi.1).min(1.0);
+        if scale_x.min(scale_y) > 0.87 {
             return None;
         }
-        let shrunk = shrink(&raster, dpi_x, dpi_y, settings.photo_dpi);
-        let small = shrunk.as_ref().unwrap_or(&raster);
-        let jpeg = jpeg::encode(small, settings.photo_quality, Colors::Halved)?;
-        // Coding a JPEG again adds its losses to the previous ones: only do it
-        // when the source is much finer than needed.
-        if shrunk.is_none()
-            && let Some(source) = jpeg::coarseness(&stream.content)
-            && source * 5 > jpeg::coarseness(&jpeg)? * 4
-        {
+        let side = |size: usize, scale: f64| ((size as f64 * scale).round() as usize).max(1);
+        Some((side(self.width, scale_x), side(self.height, scale_y)))
+    }
+
+    /// Decode the image, to find it smaller forms.
+    ///
+    /// `is_tight` tells that no other lossless coding of it is worth trying.
+    pub(super) fn open<'a>(&'a self, stream: &'a Stream, is_tight: bool) -> Option<Opened<'a>> {
+        let raster = self.decode(stream)?;
+        let is_jpeg = stream.filters().unwrap_or_default().last() == Some(&&b"DCTDecode"[..]);
+        let is_artwork = !is_jpeg && is_artwork(&raster);
+        let colorspace = stream.dict.get(b"ColorSpace").ok()?;
+        // A gray JPEG in place of a colour one needs a gray colour space,
+        // which is only known for the device one.
+        let (raster, colorspace) = match colorspace.as_name() {
+            Ok(b"DeviceRGB") => {
+                let raster = raster.into_gray_if_colorless();
+                let name = match raster.channels {
+                    1 => "DeviceGray",
+                    _ => "DeviceRGB",
+                };
+                (raster, name.into())
+            }
+            _ => (raster, colorspace.clone()),
+        };
+        Some(Opened {
+            candidate: self,
+            stream,
+            raster,
+            colorspace,
+            is_artwork,
+            is_tight,
+            tighter: OnceCell::new(),
+            split: None,
+        })
+    }
+
+    fn decode(&self, stream: &Stream) -> Option<Raster> {
+        let (width, height, channels) = (self.width, self.height, self.channels);
+        let length = width * height * channels;
+        let filters = stream.filters().unwrap_or_default();
+        let raster = match filters.split_last() {
+            Some((&b"DCTDecode", [])) => jpeg::decode(&stream.content, MAX_PIXELS)?,
+            Some((&b"DCTDecode", others)) => {
+                let mut wrapped = stream.clone();
+                let names = others.iter().map(|f| Object::Name(f.to_vec())).collect();
+                wrapped.dict.set("Filter", Object::Array(names));
+                wrapped.dict.remove(b"DecodeParms");
+                let data = wrapped.get_plain_content_with_limit(length + 65_536).ok()?;
+                jpeg::decode(&data, MAX_PIXELS)?
+            }
+            _ => {
+                let mut samples = stream.get_plain_content_with_limit(length + 4096).ok()?;
+                if samples.len() < length {
+                    return None;
+                }
+                samples.truncate(length);
+                Raster {
+                    width,
+                    height,
+                    channels,
+                    samples,
+                }
+            }
+        };
+        ((raster.width, raster.height, raster.channels) == (width, height, channels))
+            .then_some(raster)
+    }
+}
+
+/// An image being given smaller forms. One is decoded once, and analysed once
+/// for each resolution, however many forms are asked for.
+pub(super) struct Opened<'a> {
+    candidate: &'a Candidate,
+    stream: &'a Stream,
+    raster: Raster,
+    colorspace: Object,
+    /// Drawn rather than photographed: JPEG would blur it, and take more room.
+    is_artwork: bool,
+    is_tight: bool,
+    tighter: OnceCell<Option<Stream>>,
+    split: Option<Split>,
+}
+
+/// A page at some resolution, and what was found in it.
+struct Split {
+    dpi: f64,
+    size: Option<(usize, usize)>,
+    /// `None` when it is the image itself.
+    page: Option<Raster>,
+    analysis: Analysis,
+    stencils: Option<Stencils>,
+}
+
+impl Opened<'_> {
+    /// Store the image with the detail its size on the page calls for.
+    pub(super) fn form(&mut self, settings: &ImageSettings) -> Option<Replacement> {
+        // Layers keep the text sharper than any photograph of the same size,
+        // so the photograph is only tried when they do not apply.
+        self.layered(settings)
+            .filter(|page| self.is_worth_it(page))
+            .or_else(|| self.photo(settings).filter(|photo| self.is_worth_it(photo)))
+    }
+
+    /// The image itself, more compact, if it was looked for.
+    pub(super) fn into_tighter(self) -> Option<Option<Stream>> {
+        self.tighter.into_inner()
+    }
+
+    /// Changing pixels must save a good part of the image.
+    fn is_worth_it(&self, replacement: &Replacement) -> bool {
+        const MAX_RATIO: f64 = 0.8;
+        let size = replacement.size();
+        let saves = |original: usize| size < (original as f64 * MAX_RATIO) as usize;
+        let length = self.stream.content.len();
+        // Coding the original again takes longer than all the rest. It never
+        // makes a compressed photograph several times smaller.
+        let is_obvious = !self.is_artwork && size < length / 4 && is_flate(self.stream);
+        if self.is_tight || is_obvious || !saves(length) {
+            return saves(length);
+        }
+        let tighter = self.tighter.get_or_init(|| compressed_again(self.stream));
+        saves(tighter.as_ref().map_or(length, |s| s.content.len()))
+    }
+
+    fn photo(&self, settings: &ImageSettings) -> Option<Replacement> {
+        let quality = settings.photo_quality;
+        let size = self.candidate.reduced_size(settings.photo_dpi);
+        if self.is_artwork || (size.is_none() && is_as_coarse(&self.stream.content, quality)) {
             return None;
         }
-        let mut dict = stream.dict.clone();
-        dict.set("ColorSpace", colorspace.clone());
+        let shrunk = size.map(|(width, height)| self.raster.reduce(width, height));
+        let small = shrunk.as_ref().unwrap_or(&self.raster);
+        let jpeg = jpeg::encode(small, quality, Colors::Halved)?;
+        let mut dict = self.stream.dict.clone();
+        dict.set("ColorSpace", self.colorspace.clone());
         let image = SmallImage {
             width: small.width,
             height: small.height,
             jpeg,
         };
         Some(Replacement::Photo(jpeg_stream(dict, image)))
-    };
-    let layered = || {
-        let is_page = placement.width * placement.height > 12.0;
-        let is_regular = (dpi_x / dpi_y - 1.0).abs() < 0.05;
-        if !(can_layer && is_page && is_regular && placement.opaque && dpi_x > 140.0) {
+    }
+
+    fn layered(&mut self, settings: &ImageSettings) -> Option<Replacement> {
+        if !self.candidate.is_page {
             return None;
         }
-        let page = shrink(&raster, dpi_x, dpi_y, settings.ink_dpi);
-        let dpi = dpi_x.min(settings.ink_dpi);
-        let layers = layers::split(page.as_ref().unwrap_or(&raster), dpi, &settings.layers)?;
-        let page = LayeredPage::new(layers, colorspace.clone());
+        let dpi = self.candidate.dpi.0.min(settings.ink_dpi);
+        let size = self.candidate.reduced_size(settings.ink_dpi);
+        let split = self
+            .split
+            .take()
+            .filter(|split| (split.dpi, split.size) == (dpi, size))
+            .unwrap_or_else(|| {
+                let page = size.map(|(width, height)| self.raster.reduce(width, height));
+                Split {
+                    dpi,
+                    size,
+                    analysis: Analysis::new(page.as_ref().unwrap_or(&self.raster), dpi),
+                    page,
+                    stencils: None,
+                }
+            });
+        let split = self.split.insert(split);
+        let page = split.page.as_ref().unwrap_or(&self.raster);
+        let layers = split.analysis.layers(page, dpi, &settings.layers)?;
+        let stencils = split
+            .stencils
+            .get_or_insert_with(|| Stencils::new(&split.analysis));
+        let page = LayeredPage::new(layers, stencils.clone(), self.colorspace.clone());
         Some(Replacement::Layered(Box::new(page)))
+    }
+}
+
+/// Whether an image is a JPEG that gives up about as much detail as `quality`
+/// would. Coding it again would only add its losses to the previous ones.
+fn is_as_coarse(image: &[u8], quality: u8) -> bool {
+    let Some(source) = jpeg::coarseness(image) else {
+        return false;
     };
-    // Layers keep the text sharper than any photograph of the same size, so
-    // the photograph is only tried when they do not apply.
-    layered()
-        .filter(|page| page.size() < limit)
-        .or_else(|| photo().filter(|image| image.size() < limit))
+    // The tables of a JPEG depend on its quality, not on what it shows.
+    let blank = Raster {
+        width: 8,
+        height: 8,
+        channels: 1,
+        samples: vec![0; 64],
+    };
+    jpeg::encode(&blank, quality, Colors::Halved)
+        .and_then(|jpeg| jpeg::coarseness(&jpeg))
+        .is_some_and(|target| source * 5 > target * 4)
 }
 
-struct Pixels {
-    raster: Raster,
-    /// Drawn rather than photographed: JPEG would blur it, and take more room.
-    is_artwork: bool,
-}
-
-/// Decode a gray or colour image. `None` for the kinds left as they are.
-fn read_pixels(document: &Document, stream: &Stream) -> Option<Pixels> {
+/// Width, height and channels of a gray or colour image. `None` for the kinds
+/// left as they are.
+pub(super) fn describe(document: &Document, stream: &Stream) -> Option<(usize, usize, usize)> {
     let dict = &stream.dict;
+    if dict.get(b"Subtype").and_then(Object::as_name).ok()? != b"Image" {
+        return None;
+    }
     let value = |key: &[u8]| dict.get_deref(key, document).ok();
     let is_mask = value(b"ImageMask").is_some_and(|v| matches!(v, Object::Boolean(true)));
     // A colour-key mask and a matte refer to exact sample values.
@@ -186,12 +326,9 @@ fn read_pixels(document: &Document, stream: &Stream) -> Option<Pixels> {
     if value(b"BitsPerComponent")?.as_i64().ok()? != 8 {
         return None;
     }
-    let channels = channels(document, dict)?;
-    let (width, height) = dimensions(document, dict)?;
-
     let filters = stream.filters().unwrap_or_default();
-    let raster = match filters.split_last() {
-        Some((&b"DCTDecode", others)) if others.iter().all(|f| is_general_filter(f)) => {
+    let general = match filters.split_last() {
+        Some((&b"DCTDecode", others)) => {
             let transform = value(b"DecodeParms").is_some_and(|parameters| {
                 let list = parameters.as_array().map_or(&[][..], Vec::as_slice);
                 list.iter()
@@ -201,42 +338,15 @@ fn read_pixels(document: &Document, stream: &Stream) -> Option<Pixels> {
             if transform {
                 return None;
             }
-            let decoded;
-            let data = if others.is_empty() {
-                &stream.content
-            } else {
-                let mut wrapped = stream.clone();
-                let names = others.iter().map(|f| Object::Name(f.to_vec())).collect();
-                wrapped.dict.set("Filter", Object::Array(names));
-                wrapped.dict.remove(b"DecodeParms");
-                decoded = wrapped
-                    .get_plain_content_with_limit(width * height * channels + 65_536)
-                    .ok()?;
-                &decoded
-            };
-            jpeg::decode(data, MAX_PIXELS)?
+            others
         }
-        _ if filters.iter().all(|f| is_general_filter(f)) => {
-            let length = width * height * channels;
-            let mut samples = stream.get_plain_content_with_limit(length + 4096).ok()?;
-            if samples.len() < length {
-                return None;
-            }
-            samples.truncate(length);
-            Raster {
-                width,
-                height,
-                channels,
-                samples,
-            }
-        }
-        _ => return None,
+        _ => &filters[..],
     };
-    let is_jpeg = filters.last() == Some(&&b"DCTDecode"[..]);
-    ((raster.width, raster.height, raster.channels) == (width, height, channels)).then(|| Pixels {
-        is_artwork: !is_jpeg && is_artwork(&raster),
-        raster,
-    })
+    if !general.iter().all(|filter| is_general_filter(filter)) {
+        return None;
+    }
+    let (width, height) = dimensions(document, dict)?;
+    Some((width, height, channels(document, dict)?))
 }
 
 /// Drawings and screenshots repeat the same colour from one pixel to the
@@ -289,130 +399,5 @@ fn channels(document: &Document, dict: &Dictionary) -> Option<usize> {
             }
         }
         _ => None,
-    }
-}
-
-/// Reduce an image to `target` dpi. `None` if it is already close to it:
-/// resampling by a few percent softens the image and saves nothing.
-fn shrink(raster: &Raster, dpi_x: f64, dpi_y: f64, target: f64) -> Option<Raster> {
-    let scale_x = (target / dpi_x).min(1.0);
-    let scale_y = (target / dpi_y).min(1.0);
-    if scale_x.min(scale_y) > 0.87 {
-        return None;
-    }
-    let side = |size: usize, scale: f64| ((size as f64 * scale).round() as usize).max(1);
-    Some(raster.reduce(side(raster.width, scale_x), side(raster.height, scale_y)))
-}
-
-fn jpeg_stream(mut dict: Dictionary, image: SmallImage) -> Stream {
-    dict.set("Width", image.width as i64);
-    dict.set("Height", image.height as i64);
-    dict.set("BitsPerComponent", 8);
-    dict.set("Filter", "DCTDecode");
-    dict.remove(b"DecodeParms");
-    Stream::new(dict, image.jpeg).with_compression(false)
-}
-
-impl LayeredPage {
-    fn new(layers: Layers, colorspace: Object) -> Self {
-        let stencil = |bitmap: &Bitmap| {
-            let dict = dictionary! {
-                "Type" => "XObject",
-                "Subtype" => "Image",
-                "Width" => bitmap.width as i64,
-                "Height" => bitmap.height as i64,
-                "ImageMask" => true,
-                "BitsPerComponent" => 1,
-                "Filter" => "JBIG2Decode",
-            };
-            Stream::new(dict, jbig2::encode(bitmap)).with_compression(false)
-        };
-        Self {
-            ink: stencil(&layers.ink),
-            overprint: layers
-                .overprint
-                .map(|(bitmap, color)| (stencil(&bitmap), color)),
-            paper: layers.paper,
-            ink_colors: layers.ink_colors,
-            patches: layers.patches,
-            colorspace,
-        }
-    }
-
-    fn size(&self) -> usize {
-        /// Dictionaries and content of the form, then of each patch.
-        const FORM: usize = 900;
-        const PATCH: usize = 200;
-        let patches = self.patches.iter().map(|p| p.image.jpeg.len() + PATCH);
-        FORM + self.paper.jpeg.len()
-            + self.ink_colors.jpeg.len()
-            + self.ink.content.len()
-            + self.overprint.as_ref().map_or(0, |(s, _)| s.content.len())
-            + patches.sum::<usize>()
-    }
-
-    /// Add the layers to the document, and return the form that paints them.
-    ///
-    /// The form fills the unit square, as the image it replaces did, so the
-    /// pages do not change.
-    pub(super) fn into_form(self, document: &mut Document, image: &Dictionary) -> Stream {
-        let colorspace = self.colorspace;
-        let picture = |image: SmallImage| {
-            let dict = dictionary! {
-                "Type" => "XObject",
-                "Subtype" => "Image",
-                "ColorSpace" => colorspace.clone(),
-                "Interpolate" => true,
-            };
-            jpeg_stream(dict, image)
-        };
-
-        let mut objects = Dictionary::new();
-        let mut content = String::from("/Paper Do /Ink Do");
-        objects.set("Paper", document.add_object(picture(self.paper)));
-        let ink = document.add_object(self.ink);
-        let mut colors = picture(self.ink_colors);
-        colors.dict.set("Mask", ink);
-        objects.set("Ink", document.add_object(colors));
-        if let Some((stencil, color)) = self.overprint {
-            objects.set("Over", document.add_object(stencil));
-            content += " /Colors cs";
-            for value in color {
-                content += &format!(" {:.3}", f64::from(value) / 255.0);
-            }
-            content += " sc /Over Do";
-        }
-        for (i, patch) in self.patches.into_iter().enumerate() {
-            content += &format!(
-                " q {:.6} 0 0 {:.6} {:.6} {:.6} cm /Patch{i} Do Q",
-                patch.width,
-                patch.height,
-                patch.x,
-                1.0 - patch.y - patch.height,
-            );
-            objects.set(
-                format!("Patch{i}"),
-                document.add_object(picture(patch.image)),
-            );
-        }
-
-        let mut form = dictionary! {
-            "Type" => "XObject",
-            "Subtype" => "Form",
-            "BBox" => vec![0.into(), 0.into(), 1.into(), 1.into()],
-            "Resources" => dictionary! {
-                "XObject" => objects,
-                "ColorSpace" => dictionary! { "Colors" => colorspace.clone() },
-            },
-        };
-        for key in ["OC", "StructParent", "Metadata"] {
-            if let Ok(value) = image.get(key.as_bytes()) {
-                form.set(key, value.clone());
-            }
-        }
-        let mut form = Stream::new(form, content.into_bytes());
-        // Left as it is when it would not shrink.
-        let _ = form.compress();
-        form
     }
 }

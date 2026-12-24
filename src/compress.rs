@@ -34,13 +34,37 @@ use serde::Serialize;
 
 use crate::error::IdpResult;
 
+mod arithmetic;
+mod average;
+mod bitmap;
+mod compare;
+mod density;
 mod document;
+mod fit;
+mod holes;
 mod images;
+mod ink;
 mod jbig2;
 mod jpeg;
+mod jpeg_decode;
 mod layers;
+mod outlook;
+mod overprint;
+mod painting;
 mod placement;
 mod raster;
+mod rectangles;
+mod replacement;
+mod resample;
+mod save;
+mod scan;
+mod shorten;
+mod specks;
+mod streams;
+mod stretch;
+mod sums;
+mod windows;
+mod words;
 
 use images::ImageSettings;
 use layers::LayerSettings;

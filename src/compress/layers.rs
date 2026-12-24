@@ -15,11 +15,16 @@
 //! ordinary image on top of the layers. When too much of the page is like
 //! that, the page is not layered at all.
 
-use std::ops::Range;
-
-use super::jbig2::Bitmap;
+use super::average::{average_ink, average_paper};
+use super::bitmap::Bitmap;
+use super::compare::{Painted, differing_zones};
+use super::ink::{contrast_with_paper, find_ink};
 use super::jpeg::{self, Colors};
-use super::raster::{Plane, Raster, Stretched};
+use super::overprint::find_overprint;
+use super::raster::{Plane, Raster};
+use super::rectangles::{Zones, rectangles};
+use super::scan::ScanCells;
+use super::specks::leave_faint_specks;
 
 /// How finely the layers are stored.
 #[derive(Debug, Clone, Copy)]
@@ -55,82 +60,79 @@ pub(super) struct Patch {
 #[derive(Debug, Clone)]
 pub(super) struct Layers {
     pub(super) paper: SmallImage,
-    pub(super) ink: Bitmap,
     pub(super) ink_colors: SmallImage,
-    /// Dark text over a coloured stamp, and its colour. The colours of the
-    /// ink are too coarse to tell the two apart.
-    pub(super) overprint: Option<(Bitmap, Vec<u8>)>,
     pub(super) patches: Vec<Patch>,
 }
 
-/// Layer a page scanned at `dpi`. `None` when it is not ink on paper.
-pub(super) fn split(page: &Raster, dpi: f64, settings: &LayerSettings) -> Option<Layers> {
-    let luma = page.luma();
-    let contrast = contrast_with_paper(page, dpi);
-    let mut ink = find_ink(&contrast, dpi).despeckled();
-    leave_faint_specks(&mut ink, &contrast, dpi);
-    let overprint = find_overprint(page, &luma, &contrast, &ink, dpi);
-
-    // Letters have soft edges: keep their surroundings out of the paper.
-    let near_ink = Plane {
-        width: page.width,
-        height: page.height,
-        values: ink.pixels.clone(),
-    }
-    .maximum(scaled(2.0, dpi));
-    let scale = settings.paper_dpi / dpi;
-    let paper = average(page, scale, 255, |line, weights| {
-        for (weight, &ink) in weights.iter_mut().zip(&near_ink.values[line]) {
-            *weight = 1 - ink;
-        }
-    });
-    let scale = settings.color_dpi / dpi;
-    let ink_colors = average(page, scale, 0, |line, weights| {
-        let ink = ink.pixels[line.clone()].iter();
-        for ((weight, &ink), &contrast) in weights
-            .iter_mut()
-            .zip(ink)
-            .zip(&contrast.values[line.clone()])
-        {
-            *weight = if ink == 1 { ink_weight(contrast) } else { 0 };
-        }
-        if let Some((over, _)) = &overprint {
-            for (weight, &over) in weights.iter_mut().zip(&over.pixels[line]) {
-                *weight *= 1 - over;
-            }
-        }
-    });
-
-    let (paper, painted_paper) = store(&paper, settings.layer_quality, Colors::Halved)?;
-    let (ink_colors, painted_colors) = store(&ink_colors, settings.layer_quality, Colors::Full)?;
-    let mut layers = Layers {
-        paper,
-        ink,
-        ink_colors,
-        overprint,
-        patches: Vec::new(),
-    };
-    let differing = differing_zones(
-        page,
-        dpi,
-        settings.ink_tolerance,
-        &layers,
-        &painted_paper,
-        &painted_colors,
-    );
-    layers.patches = patches(page, dpi, &differing, settings)?;
-    Some(layers)
+/// What a page is made of. It depends on nothing but the page, so that layers
+/// can be stored in several levels of detail without looking for it again.
+pub(super) struct Analysis {
+    pub(super) ink: Bitmap,
+    /// Dark text over a coloured stamp, and its colour. The colours of the
+    /// ink are too coarse to tell the two apart.
+    pub(super) overprint: Option<(Bitmap, Vec<u8>)>,
+    contrast: Plane,
+    /// The ink and its soft edges, which stay out of the paper.
+    near_ink: Bitmap,
+    scan: ScanCells,
 }
 
-/// How much a pixel tells about the colour of its ink: the heart of a stroke
-/// shows it, its edges are mixed with paper.
-fn ink_weight(contrast: u8) -> u8 {
-    let contrast = u32::from(contrast);
-    (contrast * contrast * contrast / (255 * 255)).max(1) as u8
+impl Analysis {
+    /// Look for the ink of a page scanned at `dpi`.
+    pub(super) fn new(page: &Raster, dpi: f64) -> Self {
+        let contrast = contrast_with_paper(page, dpi);
+        let mut ink = find_ink(&contrast, dpi).despeckled();
+        leave_faint_specks(&mut ink, &contrast, dpi);
+        let overprint = find_overprint(page, &contrast, &ink, dpi);
+        let apart = overprint.as_ref().map(|(apart, _)| apart);
+        Self {
+            near_ink: ink.dilated(scaled(2.0, dpi)),
+            scan: ScanCells::new(page, dpi, &ink, apart),
+            contrast,
+            ink,
+            overprint,
+        }
+    }
+
+    /// Layer the page that was analysed. `None` when it is not ink on paper.
+    pub(super) fn layers(
+        &self,
+        page: &Raster,
+        dpi: f64,
+        settings: &LayerSettings,
+    ) -> Option<Layers> {
+        let over = self.overprint.as_ref();
+        let apart = over.map(|(apart, _)| apart);
+        let paper = average_paper(page, &self.near_ink, settings.paper_dpi / dpi);
+        let scale = settings.color_dpi / dpi;
+        let ink_colors = average_ink(page, &self.contrast, &self.ink, apart, scale);
+
+        let (paper, painted_paper) = store(&paper, settings.layer_quality, Colors::Halved)?;
+        let (ink_colors, painted_colors) =
+            store(&ink_colors, settings.layer_quality, Colors::Full)?;
+        let painted = Painted {
+            paper: &painted_paper,
+            colors: &painted_colors,
+            ink: &self.ink,
+            apart: over.map(|(apart, color)| (apart, &color[..])),
+            ink_tolerance: settings.ink_tolerance,
+        };
+        let differing = differing_zones(page, &self.scan, &painted);
+        Some(Layers {
+            paper,
+            ink_colors,
+            patches: patches(page, dpi, &differing, settings)?,
+        })
+    }
+}
+
+/// The contrast of the pixels of row `y` of a page with its paper.
+pub(super) fn contrast_row(contrast: &Plane, y: usize) -> &[u8] {
+    &contrast.values[y * contrast.width..][..contrast.width]
 }
 
 /// A length given in pixels at 200 dpi, at another resolution.
-fn scaled(pixels: f64, dpi: f64) -> usize {
+pub(super) fn scaled(pixels: f64, dpi: f64) -> usize {
     (pixels * dpi / 200.0).round().max(1.0) as usize
 }
 
@@ -144,506 +146,6 @@ fn store(layer: &Raster, quality: u8, colors: Colors) -> Option<(SmallImage, Ras
         jpeg,
     };
     (painted.channels == layer.channels).then_some((small, painted))
-}
-
-/// How much each pixel stands out from the paper around it.
-///
-/// The paper is what is lightest nearby. Following it locally is what lets
-/// faint text on a clean page and dark text in a shadow both stand out.
-fn contrast_with_paper(page: &Raster, dpi: f64) -> Plane {
-    /// Below this the paper is so dark that contrast means nothing.
-    const DARKEST_PAPER: u8 = 60;
-    let mut contrast = page.darkest_channel();
-    let paper = contrast
-        .block_average(scaled(3.0, dpi))
-        .median()
-        .maximum(4)
-        .blur(3)
-        .blur(3);
-    let paper = Stretched::new(
-        &paper.values,
-        (paper.width, paper.height),
-        1,
-        (page.width, page.height),
-    );
-    let mut paper_row = vec![0; page.width];
-    for (y, row) in contrast.values.chunks_exact_mut(page.width).enumerate() {
-        paper.row(y, &mut paper_row);
-        for (value, &paper) in row.iter_mut().zip(&paper_row) {
-            // Exact for these small numbers, and unlike a division of
-            // integers it vectorizes.
-            let darker = f32::from(paper.saturating_sub(*value));
-            *value = (darker * 255.0 / f32::from(paper.max(DARKEST_PAPER))) as u8;
-        }
-    }
-    contrast
-}
-
-/// Ink stands out clearly from the paper, compared with the ink around it:
-/// the edge of a black letter is as dark as the heart of a pale one.
-///
-/// It also stands out from the grain of the paper, which is strong on a gray
-/// or tinted background.
-fn find_ink(contrast: &Plane, dpi: f64) -> Bitmap {
-    /// Where nothing reaches this contrast there is no ink.
-    const FAINTEST_INK: u8 = 42;
-    /// Contrasts an edge may be cut at.
-    const EDGES: (u8, u8) = (20, 90);
-    /// How many times the grain of the calmest block ink exceeds. The grain
-    /// of the other blocks reaches two or three times as far.
-    const ABOVE_GRAIN: u32 = 4;
-    /// The paper is looked for among as many blocks as in
-    /// [`contrast_with_paper`].
-    const PAPER_NEARBY: usize = 4;
-    let step = scaled(3.0, dpi);
-    let peaks = contrast.block_maximum(step);
-    // The calmest block nearby is bare paper: all it shows is its grain.
-    let mut calm = peaks.clone();
-    calm.values.iter_mut().for_each(|peak| *peak = !*peak);
-    let calm = calm.maximum(PAPER_NEARBY);
-    let strongest = peaks.maximum(1);
-    let threshold: Vec<u8> = strongest
-        .values
-        .iter()
-        .zip(&calm.values)
-        .map(|(&strongest, &calm)| match strongest {
-            0..FAINTEST_INK => u8::MAX,
-            _ => {
-                let edge = u32::from(strongest) * 42 / 100;
-                let grain = u32::from(!calm) * ABOVE_GRAIN;
-                edge.max(grain)
-                    .clamp(u32::from(EDGES.0), u32::from(EDGES.1)) as u8
-            }
-        })
-        .collect();
-    let mut pixels = Vec::with_capacity(contrast.values.len());
-    let mut limits = Vec::with_capacity(contrast.width + step);
-    for (y, row) in contrast.values.chunks_exact(contrast.width).enumerate() {
-        if y % step == 0 {
-            limits.clear();
-            let line = &threshold[y / step * strongest.width..][..strongest.width];
-            limits.extend(line.iter().flat_map(|&t| std::iter::repeat_n(t, step)));
-        }
-        pixels.extend(row.iter().zip(&limits).map(|(c, t)| u8::from(c > t)));
-    }
-    Bitmap {
-        width: contrast.width,
-        height: contrast.height,
-        pixels,
-    }
-}
-
-/// Take out of the ink the specks that are both tiny and pale, such as the
-/// grain of a tinted box: they cost a lot to code. Dots, commas and accents
-/// are as dark as the text around them, and stay.
-///
-/// What is taken out belongs to the paper from then on, so it still shows.
-fn leave_faint_specks(ink: &mut Bitmap, contrast: &Plane, dpi: f64) {
-    const FAINT: u8 = 70;
-    // A dot of 0.6 mm.
-    let tiny = (dpi * dpi / 1900.0) as usize;
-    let (width, height) = (ink.width, ink.height);
-    let mut speck = Vec::new();
-    // Pixels already looked at are marked 2.
-    for start in 0..ink.pixels.len() {
-        if ink.pixels[start] != 1 {
-            continue;
-        }
-        ink.pixels[start] = 2;
-        speck.clear();
-        speck.push(start);
-        let mut strongest = 0;
-        let mut next = 0;
-        while let Some(&pixel) = speck.get(next) {
-            next += 1;
-            strongest = strongest.max(contrast.values[pixel]);
-            let (x, y) = (pixel % width, pixel / width);
-            for y in y.saturating_sub(1)..(y + 2).min(height) {
-                for near in y * width + x.saturating_sub(1)..y * width + (x + 2).min(width) {
-                    if ink.pixels[near] == 1 {
-                        ink.pixels[near] = 2;
-                        speck.push(near);
-                    }
-                }
-            }
-        }
-        if speck.len() <= tiny && strongest < FAINT {
-            for &pixel in &speck {
-                ink.pixels[pixel] = 0;
-            }
-        }
-    }
-    for pixel in &mut ink.pixels {
-        *pixel = u8::from(*pixel != 0);
-    }
-}
-
-/// Find neutral dark text that crosses lighter or coloured ink.
-fn find_overprint(
-    page: &Raster,
-    luma: &[u8],
-    contrast: &Plane,
-    ink: &Bitmap,
-    dpi: f64,
-) -> Option<(Bitmap, Vec<u8>)> {
-    const DARK: u8 = 125;
-    const LIGHT: u8 = 135;
-    const COLORED: u8 = 55;
-    /// Below this, a tint is noise of the scanner.
-    const TINTED: u8 = 24;
-    /// Share of the surroundings, out of 255, that light ink and coloured ink
-    /// take up in a stamp. Letters have light edges, but no coloured ones, so
-    /// a thin coloured line is enough to tell.
-    const LIGHT_NEARBY: u8 = 76;
-    const COLOR_NEARBY: u8 = 12;
-    let mut neutral = vec![0u8; luma.len()];
-    let mut light = neutral.clone();
-    let mut colored = neutral.clone();
-    let (mut light_count, mut colored_count) = (0, 0);
-    for (i, _) in ink.pixels.iter().enumerate().filter(|(_, ink)| **ink == 1) {
-        let saturation = match page.samples.get(i * 3..i * 3 + 3) {
-            Some(&[r, g, b]) if page.channels == 3 => r.max(g).max(b) - r.min(g).min(b),
-            _ => 0,
-        };
-        // The edge of a black letter is gray, and the edge of a blue line is
-        // pale blue: compare the tint with the darkness, not with a constant.
-        let is_colored =
-            saturation > COLORED || (saturation > TINTED && saturation >= (255 - luma[i]) / 2);
-        if is_colored {
-            colored[i] = 255;
-            colored_count += 1;
-        } else {
-            neutral[i] = 255;
-        }
-        if saturation > COLORED || luma[i] > LIGHT {
-            light[i] = 255;
-            light_count += 1;
-        }
-    }
-    // A stamp is a few square centimetres of it, not the edges of letters.
-    let smallest_stamp = (dpi * dpi / 20.0) as usize;
-    if light_count < smallest_stamp {
-        return None;
-    }
-    let plane = |values| Plane {
-        width: page.width,
-        height: page.height,
-        values,
-    };
-    let radius = scaled(9.0, dpi);
-    let near = |ink: Vec<u8>, share: u8| -> Vec<bool> {
-        let ink = plane(ink).blur(radius);
-        ink.values.iter().map(|&value| value > share).collect()
-    };
-    let near_light = near(light, LIGHT_NEARBY);
-    let near_color = if colored_count < smallest_stamp {
-        vec![false; luma.len()]
-    } else {
-        near(colored, COLOR_NEARBY)
-    };
-    // The heart of the letters.
-    let heart = (0..luma.len())
-        .map(|i| neutral[i] == 255 && luma[i] < DARK && (near_light[i] || near_color[i]))
-        .map(|heart| if heart { 255 } else { 0 })
-        .collect();
-    let heart = plane(heart);
-    // Where the colour tells them from the stamp, take their gray edges too:
-    // what is neutral and touches a heart. The rest is a pale stamp.
-    let mut dark = heart.maximum(1);
-    for (i, dark) in dark.values.iter_mut().enumerate() {
-        if heart.values[i] == 0 && !(neutral[i] == 255 && near_color[i]) {
-            *dark = 0;
-        }
-    }
-    // Dark specks inside a stamp are its own texture.
-    let dense = dark.blur(scaled(2.0, dpi));
-
-    let mut color = vec![0u64; page.channels];
-    let mut weights = 0;
-    let mut count = 0;
-    let pixels: Vec<u8> = (0..luma.len())
-        .map(|i| {
-            let over = dark.values[i] == 255 && dense.values[i] > 30;
-            if over {
-                count += 1;
-                let weight = u64::from(contrast.values[i]);
-                weights += weight;
-                let samples = &page.samples[i * page.channels..];
-                for (sum, &sample) in color.iter_mut().zip(samples) {
-                    *sum += u64::from(sample) * weight;
-                }
-            }
-            u8::from(over)
-        })
-        .collect();
-    let bitmap = Bitmap {
-        width: page.width,
-        height: page.height,
-        pixels,
-    };
-    (count > 60).then(|| {
-        let color = color.iter().map(|sum| (sum / weights) as u8).collect();
-        (bitmap, color)
-    })
-}
-
-/// Shrink the page, counting each pixel as much as `weigh` says: it is given
-/// the range of the pixels of a row, and fills in their weights.
-///
-/// Where nothing counts, the colour is free: it continues its surroundings,
-/// which costs nothing to code and leaves no halo.
-fn average(
-    page: &Raster,
-    scale: f64,
-    empty: u8,
-    weigh: impl Fn(Range<usize>, &mut [u8]),
-) -> Raster {
-    let channels = page.channels;
-    let target = |size: usize| ((size as f64 * scale).round() as usize).clamp(1, size);
-    let (width, height) = (target(page.width), target(page.height));
-    // First pixel of each column of cells, and the end of the last one.
-    let columns: Vec<usize> = (0..=width)
-        .map(|column| (column * page.width).div_ceil(width))
-        .collect();
-    let mut sums = vec![0u32; width * height * channels];
-    let mut weights = vec![0u32; width * height];
-    let mut row_weights = vec![0u8; page.width];
-    for y in 0..page.height {
-        let start = y * page.width;
-        let line = start..start + page.width;
-        let row = &page.samples[line.start * channels..line.end * channels];
-        weigh(line, &mut row_weights);
-        let cells = y * height / page.height * width;
-        let sums = &mut sums[cells * channels..][..width * channels];
-        let weights = &mut weights[cells..][..width];
-        match channels {
-            1 => add_row::<1>(row, &row_weights, &columns, sums, weights),
-            _ => add_row::<3>(row, &row_weights, &columns, sums, weights),
-        }
-    }
-    let mut cells: Vec<Option<[u8; 3]>> = weights
-        .iter()
-        .enumerate()
-        .map(|(cell, &weight)| {
-            (weight > 0).then(|| {
-                let mut color = [0; 3];
-                for (channel, value) in color.iter_mut().take(channels).enumerate() {
-                    *value = ((sums[cell * channels + channel] + weight / 2) / weight) as u8;
-                }
-                color
-            })
-        })
-        .collect();
-    fill_holes(&mut cells, width, height);
-    Raster {
-        width,
-        height,
-        channels,
-        samples: cells
-            .iter()
-            .flat_map(|cell| cell.unwrap_or([empty; 3]).into_iter().take(channels))
-            .collect(),
-    }
-}
-
-/// Add the weighted pixels of a row to the cells they fall in.
-fn add_row<const CHANNELS: usize>(
-    row: &[u8],
-    row_weights: &[u8],
-    columns: &[usize],
-    sums: &mut [u32],
-    weights: &mut [u32],
-) {
-    let (row, _) = row.as_chunks::<CHANNELS>();
-    let (sums, _) = sums.as_chunks_mut::<CHANNELS>();
-    for ((range, sums), total) in columns.windows(2).zip(sums).zip(weights) {
-        let range = range[0]..range[1];
-        for (pixel, &weight) in row[range.clone()].iter().zip(&row_weights[range]) {
-            let weight = u32::from(weight);
-            *total += weight;
-            for (sum, &sample) in sums.iter_mut().zip(pixel) {
-                *sum += u32::from(sample) * weight;
-            }
-        }
-    }
-}
-
-/// Fill the empty cells from a half-size version of the image, itself filled
-/// the same way.
-fn fill_holes(cells: &mut [Option<[u8; 3]>], width: usize, height: usize) {
-    if width * height <= 1 || cells.iter().all(Option::is_some) {
-        return;
-    }
-    let (half_width, half_height) = (width.div_ceil(2), height.div_ceil(2));
-    let mut half = Vec::with_capacity(half_width * half_height);
-    for y in 0..half_height {
-        for x in 0..half_width {
-            let mut sum = [0u32; 3];
-            let mut count = 0;
-            for cy in y * 2..(y * 2 + 2).min(height) {
-                let row = &cells[cy * width + x * 2..cy * width + (x * 2 + 2).min(width)];
-                for color in row.iter().flatten() {
-                    count += 1;
-                    for (sum, &value) in sum.iter_mut().zip(color) {
-                        *sum += u32::from(value);
-                    }
-                }
-            }
-            half.push((count > 0).then(|| sum.map(|s| (s / count) as u8)));
-        }
-    }
-    fill_holes(&mut half, half_width, half_height);
-    let filled: Vec<u8> = half.iter().flat_map(|c| c.unwrap_or_default()).collect();
-    if half.iter().any(Option::is_none) {
-        return;
-    }
-    let smooth = Stretched::new(&filled, (half_width, half_height), 3, (width, height));
-    let mut row = vec![0; width * 3];
-    for (y, line) in cells.chunks_exact_mut(width).enumerate() {
-        smooth.row(y, &mut row);
-        for (cell, color) in line.iter_mut().zip(row.chunks_exact(3)) {
-            cell.get_or_insert([color[0], color[1], color[2]]);
-        }
-    }
-}
-
-/// A grid of page zones that do not look like the scan.
-struct Zones {
-    /// Side of a zone, in pixels of the page.
-    size: usize,
-    columns: usize,
-    rows: usize,
-    differ: Vec<bool>,
-}
-
-/// Sums over the cells of a zone.
-#[derive(Debug, Clone, Copy, Default)]
-struct ZoneSums {
-    /// Squared differences that go unnoticed.
-    allowed: f64,
-    /// Squared differences between the layers and the scan.
-    differences: f64,
-    /// Variances of the scan inside each cell.
-    contrast: f64,
-}
-
-/// Paint the layers and compare them with the scan.
-///
-/// The comparison uses the average of small cells, about the detail one sees
-/// at reading distance: the exact softness of a letter's edge does not
-/// matter, a missing or altered line does.
-///
-/// Where there is ink, its shape is exact and only its shade can be off, by
-/// `ink_tolerance`. Where there is none, a difference may be something that
-/// was not recognized as ink, and always gets the strictest tolerance.
-fn differing_zones(
-    page: &Raster,
-    dpi: f64,
-    ink_tolerance: f64,
-    layers: &Layers,
-    paper: &Raster,
-    colors: &Raster,
-) -> Zones {
-    /// Cells on the side of a zone.
-    const ZONE: usize = 8;
-    /// Root mean square difference a zone without ink may show, out of 255.
-    const TOLERANCE: f64 = 7.0;
-    /// Smallest side of a cell, in pixels. In fewer of them, where a letter
-    /// falls on the grid of pixels counts as a difference.
-    const SMALLEST_CELL: usize = 4;
-    /// Share of the contrast inside the cells that may be added to it:
-    /// differences show less along the edges of letters than on blank paper.
-    /// Photographs, which change slowly, get next to nothing from it.
-    const MASKING: f64 = 0.3;
-    let channels = page.channels;
-    let cell = scaled(4.0, dpi).max(SMALLEST_CELL);
-    let size = cell * ZONE;
-    let (columns, rows) = (page.width.div_ceil(size), page.height.div_ceil(size));
-    let cell_columns = page.width.div_ceil(cell);
-
-    let area = (page.width, page.height);
-    let paper = Stretched::new(&paper.samples, (paper.width, paper.height), channels, area);
-    let colors = Stretched::new(
-        &colors.samples,
-        (colors.width, colors.height),
-        channels,
-        area,
-    );
-    // Sums over the rows of a line of cells, one per sample: whole rows are
-    // added together, which vectorizes.
-    let stride = page.width * channels;
-    let mut painted = vec![0u8; stride];
-    let mut differences = vec![0i32; stride];
-    let mut values = vec![0u32; stride];
-    let mut squares = vec![0u32; stride];
-    let mut inked = vec![0u8; page.width];
-    let mut zones = vec![ZoneSums::default(); columns * rows];
-
-    for y in 0..page.height {
-        let line = y * page.width..(y + 1) * page.width;
-        let ink = &layers.ink.pixels[line.clone()];
-        paper.row(y, &mut painted);
-        colors.row_where(y, ink, &mut painted);
-        if let Some((over, color)) = &layers.overprint {
-            let pixels = painted.chunks_exact_mut(channels);
-            for (pixel, _) in pixels.zip(&over.pixels[line]).filter(|(_, o)| **o == 1) {
-                pixel.copy_from_slice(color);
-            }
-        }
-        for (inked, ink) in inked.iter_mut().zip(ink) {
-            *inked |= ink;
-        }
-        let scan = &page.samples[y * stride..(y + 1) * stride];
-        for (sum, (&painted, &scan)) in differences.iter_mut().zip(painted.iter().zip(scan)) {
-            *sum += i32::from(painted) - i32::from(scan);
-        }
-        for (sum, &scan) in values.iter_mut().zip(scan) {
-            *sum += u32::from(scan);
-        }
-        for (sum, &scan) in squares.iter_mut().zip(scan) {
-            *sum += u32::from(scan) * u32::from(scan);
-        }
-
-        let lines = y % cell + 1;
-        if lines < cell && y + 1 < page.height {
-            continue;
-        }
-        for x in 0..cell_columns {
-            let across = x * cell..((x + 1) * cell).min(page.width);
-            let pixels = (lines * across.len()) as f64;
-            let tolerance = if inked[across.clone()].contains(&1) {
-                ink_tolerance
-            } else {
-                TOLERANCE
-            };
-            let zone = &mut zones[y / size * columns + x / ZONE];
-            for channel in 0..channels {
-                let samples = || across.clone().map(|x| x * channels + channel);
-                let difference: i32 = samples().map(|i| differences[i]).sum();
-                let value: u32 = samples().map(|i| values[i]).sum();
-                let square: u32 = samples().map(|i| squares[i]).sum();
-                let difference = f64::from(difference) / pixels;
-                let mean = f64::from(value) / pixels;
-                zone.allowed += tolerance * tolerance;
-                zone.differences += difference * difference;
-                zone.contrast += (f64::from(square) / pixels - mean * mean).max(0.0);
-            }
-        }
-        differences.fill(0);
-        values.fill(0);
-        squares.fill(0);
-        inked.fill(0);
-    }
-    let differ = zones
-        .iter()
-        .map(|zone| zone.differences > zone.allowed + MASKING * MASKING * zone.contrast)
-        .collect();
-    Zones {
-        size,
-        columns,
-        rows,
-        differ,
-    }
 }
 
 /// Cut the differing zones out of the page, as few rectangles as possible.
@@ -684,54 +186,6 @@ fn patches(page: &Raster, dpi: f64, zones: &Zones, settings: &LayerSettings) -> 
         .collect()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Rectangle {
-    x: usize,
-    y: usize,
-    width: usize,
-    height: usize,
-}
-
-impl Rectangle {
-    /// Whether the two overlap or touch.
-    fn meets(&self, other: &Self) -> bool {
-        self.x <= other.x + other.width
-            && other.x <= self.x + self.width
-            && self.y <= other.y + other.height
-            && other.y <= self.y + self.height
-    }
-
-    fn union(&self, other: &Self) -> Self {
-        let (x, y) = (self.x.min(other.x), self.y.min(other.y));
-        Self {
-            x,
-            y,
-            width: (self.x + self.width).max(other.x + other.width) - x,
-            height: (self.y + self.height).max(other.y + other.height) - y,
-        }
-    }
-}
-
-/// Cover the differing zones with rectangles that do not meet.
-fn rectangles(zones: &Zones) -> Vec<Rectangle> {
-    let mut rectangles: Vec<Rectangle> = Vec::new();
-    for (i, _) in zones.differ.iter().enumerate().filter(|(_, d)| **d) {
-        let mut rectangle = Rectangle {
-            x: i % zones.columns,
-            y: i / zones.columns,
-            width: 1,
-            height: 1,
-        };
-        // Growing may reach others: repeat until it does not.
-        while let Some(met) = rectangles.iter().position(|r| r.meets(&rectangle)) {
-            rectangle = rectangle.union(&rectangles.swap_remove(met));
-        }
-        rectangles.push(rectangle);
-    }
-    rectangles.sort_by_key(|r| (r.y, r.x));
-    rectangles
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -770,14 +224,22 @@ mod tests {
         }
     }
 
+    /// What a page is made of, with its layers.
+    fn split(page: &Raster, dpi: f64) -> Option<(Analysis, Layers)> {
+        let parts = Analysis::new(page, dpi);
+        let layers = parts.layers(page, dpi, &SETTINGS)?;
+        Some((parts, layers))
+    }
+
     #[test]
     fn text_becomes_ink_and_nothing_else() {
         let page = text_page();
-        let layers = split(&page, 200.0, &SETTINGS).unwrap();
+        let (parts, layers) = split(&page, 200.0).unwrap();
         assert!(layers.patches.is_empty(), "{:?}", layers.patches.len());
-        assert!(layers.overprint.is_none());
+        assert!(parts.overprint.is_none());
+        let ink = parts.ink.to_pixels();
         let wrong = (0..page.width * page.height)
-            .filter(|&i| (page.samples[i * 3] < 100) != (layers.ink.pixels[i] == 1))
+            .filter(|&i| (page.samples[i * 3] < 100) != (ink[i] == 1))
             .count();
         assert_eq!(wrong, 0);
     }
@@ -792,7 +254,7 @@ mod tests {
                 page.samples[i..i + 3].copy_from_slice(&[value as u8, 120, 255 - value as u8]);
             }
         }
-        let layers = split(&page, 200.0, &SETTINGS).unwrap();
+        let (_, layers) = split(&page, 200.0).unwrap();
         assert_eq!(layers.patches.len(), 1);
         let patch = &layers.patches[0];
         assert!(
@@ -812,7 +274,7 @@ mod tests {
             let (x, y) = ((i / 3 % 800) as f64, (i / 3 / 800) as f64);
             *value = (128.0 + 100.0 * (x / 1.9).sin() * (y / 2.3).cos()) as u8;
         }
-        assert!(split(&page, 200.0, &SETTINGS).is_none());
+        assert!(split(&page, 200.0).is_none());
     }
 
     #[test]
@@ -834,9 +296,10 @@ mod tests {
         let contrast = contrast_with_paper(&page, 200.0);
         let mut ink = find_ink(&contrast, 200.0).despeckled();
         leave_faint_specks(&mut ink, &contrast, 200.0);
+        let ink = ink.to_pixels();
         let text = text_page();
         let wrong = (0..page.width * page.height)
-            .filter(|&i| (text.samples[i * 3] < 100) != (ink.pixels[i] == 1))
+            .filter(|&i| (text.samples[i * 3] < 100) != (ink[i] == 1))
             .count();
         assert!(wrong < page.width * page.height / 40, "{wrong}");
     }
@@ -852,9 +315,9 @@ mod tests {
         };
         dot(&mut page, 40, 30, 195);
         dot(&mut page, 60, 30, 40);
-        let ink = split(&page, 200.0, &SETTINGS).unwrap().ink;
-        assert_eq!(ink.pixels[30 * page.width + 40], 0);
-        assert_eq!(ink.pixels[30 * page.width + 60], 1);
+        let ink = Analysis::new(&page, 200.0).ink.to_pixels();
+        assert_eq!(ink[30 * page.width + 40], 0);
+        assert_eq!(ink[30 * page.width + 60], 1);
     }
 
     #[test]
@@ -871,8 +334,8 @@ mod tests {
                 page.samples[i..i + 3].copy_from_slice(&color);
             }
         }
-        let overprint = split(&page, 200.0, &SETTINGS).unwrap().overprint;
-        let in_stamp = |over: &Bitmap| over.pixels[210 * 800..410 * 800].contains(&1);
+        let overprint = Analysis::new(&page, 200.0).overprint;
+        let in_stamp = |over: &Bitmap| over.to_pixels()[210 * 800..410 * 800].contains(&1);
         assert!(!overprint.is_some_and(|(over, _)| in_stamp(&over)));
     }
 
@@ -887,37 +350,28 @@ mod tests {
                 }
             }
         }
-        let (over, color) = split(&page, 200.0, &SETTINGS).unwrap().overprint.unwrap();
-        assert!(over.pixels.iter().filter(|&&p| p == 1).count() > 500);
+        let (over, color) = Analysis::new(&page, 200.0).overprint.unwrap();
+        assert!(over.count() > 500);
         assert!(color.iter().all(|&c| c < 90), "{color:?}");
     }
 
     #[test]
-    fn rectangles_that_touch_become_one() {
-        let zones = |rows: &[&str]| Zones {
-            size: 1,
-            columns: rows[0].len(),
-            rows: rows.len(),
-            differ: rows.concat().bytes().map(|b| b == b'#').collect(),
-        };
-        let found = rectangles(&zones(&["#....", ".#...", "....#"]));
-        assert_eq!(
-            found,
-            [
-                Rectangle {
-                    x: 0,
-                    y: 0,
-                    width: 2,
-                    height: 2
-                },
-                Rectangle {
-                    x: 4,
-                    y: 2,
-                    width: 1,
-                    height: 1
-                },
-            ]
-        );
-        assert!(rectangles(&zones(&["...", "..."])).is_empty());
+    fn pages_of_any_size_and_look_are_split() {
+        for (width, height) in [(1, 1), (1, 70), (65, 2), (63, 64), (17, 129)] {
+            for channels in [1, 3] {
+                for dpi in [30.0, 300.0, 2000.0] {
+                    let samples = (0..width * height * channels).map(|i| (i * i / 3) as u8);
+                    let page = Raster {
+                        width,
+                        height,
+                        channels,
+                        samples: samples.collect(),
+                    };
+                    if let Some((parts, _)) = split(&page, dpi) {
+                        assert_eq!((parts.ink.width(), parts.ink.height()), (width, height));
+                    }
+                }
+            }
+        }
     }
 }

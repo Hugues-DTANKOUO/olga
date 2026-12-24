@@ -43,7 +43,7 @@ html = ["dep:scraper", "dep:ego-tree", "dep:encoding_rs"]
 
 # PDF compression (`olga::compress`, `olga compress`). Independent of the
 # decoders: it rewrites documents, and needs none of them.
-compress = ["dep:lopdf", "dep:mozjpeg-rs", "dep:zune-jpeg"]
+compress = ["dep:lopdf", "dep:zune-jpeg"]
 
 # Private umbrella : pulled in by `xlsx` and `docx`. Both OOXML
 # formats share quick-xml (parsing) + zip (archive reading). Listing
@@ -77,7 +77,6 @@ zip = { version = "9.10", default-features = false, features = ["deflate"], opti
 
 # ─── PDF compression ────────────────────────────────────────────
 lopdf = { version = "0.48", default-features = false, optional = true }
-mozjpeg-rs = { version = "0.10", default-features = false, features = ["simd"], optional = true }
 zune-jpeg = { version = "0.5", optional = true }
 
 [dev-dependencies]
@@ -89,6 +88,8 @@ predicates = "3"
 # A renderer that shares no code with Olga or its dependencies, to compare
 # compressed pages with the originals.
 hayro = "0.10"
+# An encoder that Olga does not share, to test how it reads JPEG images.
+mozjpeg-rs = { version = "0.10", default-features = false, features = ["simd"] }
 
 [[bench]]
 name = "layout_bench"

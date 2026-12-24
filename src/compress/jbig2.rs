@@ -6,18 +6,13 @@
 //! saves more and is known for silently turning a 6 into an 8, so it has no
 //! place here.
 
-/// A one-bit image, one byte per pixel: 1 is ink, 0 is paper.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Bitmap {
-    pub(super) width: usize,
-    pub(super) height: usize,
-    pub(super) pixels: Vec<u8>,
-}
+use super::arithmetic::{ArithmeticCoder, MOST, ONE, Run};
+use super::bitmap::Bitmap;
 
 /// Encode a bitmap as the content of a `JBIG2Decode` stream.
 pub(super) fn encode(bitmap: &Bitmap) -> Vec<u8> {
     let data = encode_generic_region(bitmap);
-    let (width, height) = (bitmap.width as u32, bitmap.height as u32);
+    let (width, height) = (bitmap.width() as u32, bitmap.height() as u32);
     let mut out = Vec::with_capacity(data.len() + 80);
 
     // Page information segment: number 0, type 48, page 1.
@@ -48,252 +43,128 @@ fn push_u32s(out: &mut Vec<u8>, values: &[u32]) {
 /// Code the pixels with template 0 and typical prediction (§6.2.5).
 fn encode_generic_region(bitmap: &Bitmap) -> Vec<u8> {
     /// Context of the "same as the row above" flag (figure 8).
-    const TYPICAL: usize = 0x9B25;
-    let width = bitmap.width;
-    let blank = vec![0u8; width];
+    const TYPICAL: u32 = 0x9B25;
+    let blank = vec![0; bitmap.width().div_ceil(64)];
     let mut coder = ArithmeticCoder::new();
+    let most_blank = bitmap.width() / MOST + 1;
+    let mut runs = vec![0; bitmap.width().min(BUFFER) + 2 * most_blank + 64 + CHUNK];
     let (mut above2, mut above) = (&blank[..], &blank[..]);
     let mut was_typical = false;
-
-    for row in bitmap.pixels.chunks_exact(width) {
+    for y in 0..bitmap.height() {
+        let row = bitmap.row(y);
         let typical = row == above;
-        coder.encode(TYPICAL, u8::from(typical != was_typical));
+        coder.encode(&[ONE | TYPICAL << 1 | u32::from(typical != was_typical)]);
         was_typical = typical;
         if !typical {
-            // Sliding windows over the pixels already coded: five on the
-            // second row above, seven on the row above, four on this one.
-            let at = |row: &[u8], x: usize| usize::from(row.get(x).copied().unwrap_or(0));
-            let mut far = at(above2, 0) << 1 | at(above2, 1);
-            let mut near = at(above, 0) << 2 | at(above, 1) << 1 | at(above, 2);
-            let mut left = 0;
-            for (x, &pixel) in row.iter().enumerate() {
-                far = (far << 1 | at(above2, x + 2)) & 0x1F;
-                near = (near << 1 | at(above, x + 3)) & 0x7F;
-                coder.encode(far << 11 | near << 4 | left, pixel);
-                left = (left << 1 | usize::from(pixel)) & 0xF;
-            }
+            encode_row([above2, above, row], bitmap.width(), &mut runs, &mut coder);
         }
         (above2, above) = (above, row);
     }
     coder.finish()
 }
 
-/// Probability estimate, and the states that follow a likely and an unlikely
-/// symbol (table E.1).
-struct State {
-    probability: u32,
-    likely: u8,
-    unlikely: u8,
-    switch: bool,
+/// Pixels read at a time.
+const CHUNK: usize = 8;
+
+/// Runs gathered before they are coded: few enough to stay in the cache, and
+/// to keep a huge row from taking a huge buffer.
+const BUFFER: usize = 4096;
+
+/// Code the pixels of a row, given the two rows above it. `runs` is a buffer.
+///
+/// A context is made of pixels already coded: five on the second row above,
+/// seven on the row above, four on the row itself.
+fn encode_row(rows: [&[u64]; 3], width: usize, runs: &mut [Run], coder: &mut ArithmeticCoder) {
+    // The current word of each row, between its two neighbours.
+    let mut words = rows.map(|row| [0, 0, row[0]]);
+    let (mut count, mut read) = (0, 0);
+    for i in 0..rows[0].len() {
+        if count >= BUFFER {
+            coder.encode(&runs[..count]);
+            count = 0;
+        }
+        for (words, row) in words.iter_mut().zip(rows) {
+            *words = [words[1], words[2], row.get(i + 1).copied().unwrap_or(0)];
+        }
+        let [above2, above, row] = words;
+        let first = i * 64;
+        let mut busy = near_ink(above2, above, row);
+        if width - first < 64 {
+            busy &= !(!0 >> (width - first));
+        }
+        while busy != 0 {
+            let start = busy.leading_zeros() as usize;
+            busy |= !(!0 >> start);
+            let end = busy.leading_ones() as usize;
+            busy = if end == 64 { 0 } else { busy & !0 >> end };
+
+            // All that was skipped is paper surrounded by paper.
+            count += blank_runs(first + start - read, &mut runs[count..]);
+            read = first + end;
+            // Whole chunks, which the compiler vectorizes. What the last one
+            // has in excess is overwritten.
+            for x in (start..end).step_by(CHUNK) {
+                let above2 = around(above2, x) << 11;
+                let above = around(above, x) << 5;
+                let row = around(row, x) >> 3;
+                let chunk = &mut runs[count + x - start..][..CHUNK];
+                for (i, run) in chunk.iter_mut().enumerate() {
+                    let shift = 8 - i as u32;
+                    *run = ONE
+                        | above2 >> shift & 0x1F000
+                        | above >> shift & 0x00FE0
+                        | row >> shift & 0x0001F;
+                }
+            }
+            count += end - start;
+        }
+    }
+    count += blank_runs(width - read, &mut runs[count..]);
+    coder.encode(&runs[..count]);
 }
 
-#[rustfmt::skip]
-const STATES: [State; 47] = {
-    const fn s(probability: u32, likely: u8, unlikely: u8, switch: u8) -> State {
-        State { probability, likely, unlikely, switch: switch == 1 }
+/// Write runs of paper surrounded by paper, and return how many it took.
+#[inline(always)]
+fn blank_runs(mut pixels: usize, runs: &mut [Run]) -> usize {
+    let mut count = 0;
+    while pixels > MOST {
+        runs[count] = MOST as u32 * ONE;
+        pixels -= MOST;
+        count += 1;
     }
-    [
-        s(0x5601, 1, 1, 1), s(0x3401, 2, 6, 0), s(0x1801, 3, 9, 0), s(0x0AC1, 4, 12, 0),
-        s(0x0521, 5, 29, 0), s(0x0221, 38, 33, 0), s(0x5601, 7, 6, 1), s(0x5401, 8, 14, 0),
-        s(0x4801, 9, 14, 0), s(0x3801, 10, 14, 0), s(0x3001, 11, 17, 0), s(0x2401, 12, 18, 0),
-        s(0x1C01, 13, 20, 0), s(0x1601, 29, 21, 0), s(0x5601, 15, 14, 1), s(0x5401, 16, 14, 0),
-        s(0x5101, 17, 15, 0), s(0x4801, 18, 16, 0), s(0x3801, 19, 17, 0), s(0x3401, 20, 18, 0),
-        s(0x3001, 21, 19, 0), s(0x2801, 22, 19, 0), s(0x2401, 23, 20, 0), s(0x2201, 24, 21, 0),
-        s(0x1C01, 25, 22, 0), s(0x1801, 26, 23, 0), s(0x1601, 27, 24, 0), s(0x1401, 28, 25, 0),
-        s(0x1201, 29, 26, 0), s(0x1101, 30, 27, 0), s(0x0AC1, 31, 28, 0), s(0x09C1, 32, 29, 0),
-        s(0x08A1, 33, 30, 0), s(0x0521, 34, 31, 0), s(0x0441, 35, 32, 0), s(0x02A1, 36, 33, 0),
-        s(0x0221, 37, 34, 0), s(0x0141, 38, 35, 0), s(0x0111, 39, 36, 0), s(0x0085, 40, 37, 0),
-        s(0x0049, 41, 38, 0), s(0x0025, 42, 39, 0), s(0x0015, 43, 40, 0), s(0x0009, 44, 41, 0),
-        s(0x0005, 45, 42, 0), s(0x0001, 45, 43, 0), s(0x5601, 46, 46, 0),
-    ]
-};
-
-/// The MQ coder of annex E, with the register names of the standard.
-struct ArithmeticCoder {
-    a: u32,
-    c: u32,
-    ct: u32,
-    /// Index in [`STATES`] and likely symbol of each context.
-    contexts: Vec<(u8, u8)>,
-    /// Output, after one placeholder byte that never reaches the stream.
-    out: Vec<u8>,
+    runs[count] = pixels as u32 * ONE;
+    count + usize::from(pixels > 0)
 }
 
-impl ArithmeticCoder {
-    fn new() -> Self {
-        Self {
-            a: 0x8000,
-            c: 0,
-            ct: 12,
-            contexts: vec![(0, 0); 1 << 16],
-            out: vec![0],
-        }
-    }
+/// Sixteen pixels, from the fourth before `x`.
+#[inline(always)]
+fn around([before, word, after]: [u64; 3], x: usize) -> u32 {
+    let from_before = before << 60 | word >> 4;
+    let from_word = word << 60 | after >> 4;
+    ((from_before << x | from_word >> 1 >> (63 - x)) >> 48) as u32
+}
 
-    fn encode(&mut self, context: usize, symbol: u8) {
-        let (index, likely) = &mut self.contexts[context];
-        let state = &STATES[usize::from(*index)];
-        let q = state.probability;
-        self.a -= q;
-        if symbol == *likely {
-            if self.a & 0x8000 != 0 {
-                self.c += q;
-                return;
-            }
-            if self.a < q {
-                self.a = q;
-            } else {
-                self.c += q;
-            }
-            *index = state.likely;
-        } else {
-            if self.a < q {
-                self.c += q;
-            } else {
-                self.a = q;
-            }
-            if state.switch {
-                *likely ^= 1;
-            }
-            *index = state.unlikely;
-        }
-        while self.a & 0x8000 == 0 {
-            self.a <<= 1;
-            self.c <<= 1;
-            self.ct -= 1;
-            if self.ct == 0 {
-                self.byte_out();
-            }
-        }
-    }
-
-    /// Move a byte out of the register, with a stuffed bit after 0xFF so that
-    /// a later carry cannot ripple through it.
-    fn byte_out(&mut self) {
-        let last = self.out.len() - 1;
-        if self.out[last] != 0xFF && self.c >= 0x800_0000 {
-            self.out[last] += 1;
-            self.c &= 0x7FF_FFFF;
-        }
-        if self.out[last] == 0xFF {
-            self.out.push((self.c >> 20) as u8);
-            self.c &= 0xF_FFFF;
-            self.ct = 7;
-        } else {
-            self.out.push((self.c >> 19) as u8);
-            self.c &= 0x7_FFFF;
-            self.ct = 8;
-        }
-    }
-
-    fn finish(mut self) -> Vec<u8> {
-        let upper = self.c + self.a;
-        self.c |= 0xFFFF;
-        if self.c >= upper {
-            self.c -= 0x8000;
-        }
-        for _ in 0..2 {
-            self.c <<= self.ct;
-            self.byte_out();
-        }
-        if self.out.last() == Some(&0xFF) {
-            self.out.pop();
-        }
-        self.out.extend([0xFF, 0xAC]);
-        self.out.remove(0);
-        self.out
-    }
+/// The pixels that are ink or have some in their context.
+fn near_ink(above2: [u64; 3], above: [u64; 3], row: [u64; 3]) -> u64 {
+    let or = |a: [u64; 3], b: [u64; 3]| [a[0] | b[0], a[1] | b[1], a[2] | b[2]];
+    let before = |[before, word, _]: [u64; 3], by: u32| word >> by | before << (64 - by);
+    let after = |[_, word, after]: [u64; 3], by: u32| word << by | after >> (64 - by);
+    let both = or(above2, above);
+    let all = or(both, row);
+    all[1]
+        | before(all, 1)
+        | before(all, 2)
+        | before(or(above, row), 3)
+        | before(row, 4)
+        | after(both, 1)
+        | after(both, 2)
+        | after(above, 3)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::arithmetic::tests::Decoder;
     use super::*;
-
-    /// The matching decoder (annex E.3), to prove what comes out is what went
-    /// in without trusting the encoder.
-    struct Decoder<'a> {
-        data: &'a [u8],
-        at: usize,
-        a: u32,
-        c: u32,
-        ct: u32,
-        contexts: Vec<(u8, u8)>,
-    }
-
-    impl<'a> Decoder<'a> {
-        fn new(data: &'a [u8]) -> Self {
-            let mut decoder = Self {
-                data,
-                at: 0,
-                a: 0x8000,
-                c: u32::from(data[0]) << 16,
-                ct: 0,
-                contexts: vec![(0, 0); 1 << 16],
-            };
-            decoder.byte_in();
-            decoder.c <<= 7;
-            decoder.ct -= 7;
-            decoder
-        }
-
-        fn byte(&self, at: usize) -> u32 {
-            self.data.get(at).map_or(0xFF, |&b| u32::from(b))
-        }
-
-        fn byte_in(&mut self) {
-            if self.byte(self.at) == 0xFF {
-                if self.byte(self.at + 1) > 0x8F {
-                    self.c += 0xFF00;
-                    self.ct = 8;
-                } else {
-                    self.at += 1;
-                    self.c += self.byte(self.at) << 9;
-                    self.ct = 7;
-                }
-            } else {
-                self.at += 1;
-                self.c += self.byte(self.at) << 8;
-                self.ct = 8;
-            }
-        }
-
-        fn decode(&mut self, context: usize) -> u8 {
-            let (index, likely) = &mut self.contexts[context];
-            let state = &STATES[usize::from(*index)];
-            self.a -= state.probability;
-            let in_lower = self.c >> 16 < state.probability;
-            if !in_lower {
-                self.c -= state.probability << 16;
-                if self.a & 0x8000 != 0 {
-                    return *likely;
-                }
-            }
-            let is_likely = in_lower == (self.a < state.probability);
-            if in_lower {
-                self.a = state.probability;
-            }
-            let symbol = if is_likely {
-                *index = state.likely;
-                *likely
-            } else {
-                let symbol = 1 - *likely;
-                if state.switch {
-                    *likely = symbol;
-                }
-                *index = state.unlikely;
-                symbol
-            };
-            while self.a & 0x8000 == 0 {
-                if self.ct == 0 {
-                    self.byte_in();
-                }
-                self.a <<= 1;
-                self.c <<= 1;
-                self.ct -= 1;
-            }
-            symbol
-        }
-    }
 
     fn decode(data: &[u8], width: usize, height: usize) -> Vec<u8> {
         let mut decoder = Decoder::new(data);
@@ -325,17 +196,14 @@ mod tests {
     }
 
     fn assert_round_trip(width: usize, height: usize, ink: impl Fn(usize, usize) -> bool) {
-        let bitmap = Bitmap {
-            width,
-            height,
-            pixels: (0..width * height)
-                .map(|i| u8::from(ink(i % width, i / width)))
-                .collect(),
-        };
+        let pixels: Vec<u8> = (0..width * height)
+            .map(|i| u8::from(ink(i % width, i / width)))
+            .collect();
+        let bitmap = Bitmap::from_pixels(width, height, &pixels);
         let stream = encode(&bitmap);
         assert!(stream.ends_with(&[0xFF, 0xAC]));
         assert!(
-            decode(&stream[11 + 19 + 11 + 26..], width, height) == bitmap.pixels,
+            decode(&stream[11 + 19 + 11 + 26..], width, height) == pixels,
             "{width}x{height}"
         );
     }
@@ -351,6 +219,19 @@ mod tests {
         for (width, height) in [(1, 1), (1, 9), (2, 3), (3, 3), (4, 1), (5, 40)] {
             assert_round_trip(width, height, |x, y| (x * 5 + y * 3) % 4 < 2);
         }
+        for width in [60, 61, 63, 64, 65, 67, 68, 127, 128, 129] {
+            assert_round_trip(width, 40, |x, y| (x + y) % 17 < 3 || x % 64 > 61);
+        }
+    }
+
+    #[test]
+    fn long_runs_of_paper_survive() {
+        // Rare dots bring the coder to its most confident state, in which it
+        // takes many pixels at a time.
+        assert_round_trip(3000, 200, |x, y| x == y * 13 % 2999);
+        // Longer than a run can be.
+        assert_round_trip(100_000, 3, |x, y| x == 70_000 || (x, y) == (99_999, 1));
+        assert_round_trip(4 * MOST, 2, |x, _| x == 2 * MOST);
     }
 
     #[test]
