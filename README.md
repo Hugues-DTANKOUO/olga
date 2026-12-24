@@ -153,7 +153,8 @@ print(report["original_size"], "→", report["compressed_size"])
 
 - **Scanned pages** are split into ink, colours and paper. The text keeps
   its scanned shapes at up to 300 dpi: nothing is recognized, retyped or
-  substituted.
+  substituted. Only the pixels on the edge of a letter that the scan
+  leaves undecided are settled, on the side that makes the edge smooth.
 - **Photographs** get the resolution their size on the page calls for.
 - **Text, fonts, links, forms and tags** are kept, and coded more tightly.
 

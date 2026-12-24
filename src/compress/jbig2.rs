@@ -6,7 +6,7 @@
 //! saves more and is known for silently turning a 6 into an 8, so it has no
 //! place here.
 
-use super::arithmetic::{ArithmeticCoder, MOST, ONE, Run};
+use super::arithmetic::{ArithmeticCoder, Symbol};
 use super::bitmap::Bitmap;
 
 /// Encode a bitmap as the content of a `JBIG2Decode` stream.
@@ -43,46 +43,30 @@ fn push_u32s(out: &mut Vec<u8>, values: &[u32]) {
 /// Code the pixels with template 0 and typical prediction (§6.2.5).
 fn encode_generic_region(bitmap: &Bitmap) -> Vec<u8> {
     /// Context of the "same as the row above" flag (figure 8).
-    const TYPICAL: u32 = 0x9B25;
+    const TYPICAL: Symbol = 0x9B25;
     let blank = vec![0; bitmap.width().div_ceil(64)];
     let mut coder = ArithmeticCoder::new();
-    let most_blank = bitmap.width() / MOST + 1;
-    let mut runs = vec![0; bitmap.width().min(BUFFER) + 2 * most_blank + 64 + CHUNK];
     let (mut above2, mut above) = (&blank[..], &blank[..]);
     let mut was_typical = false;
     for y in 0..bitmap.height() {
         let row = bitmap.row(y);
         let typical = row == above;
-        coder.encode(&[ONE | TYPICAL << 1 | u32::from(typical != was_typical)]);
+        coder.repeat(TYPICAL << 1 | u32::from(typical != was_typical), 1);
         was_typical = typical;
         if !typical {
-            encode_row([above2, above, row], bitmap.width(), &mut runs, &mut coder);
+            encode_row([above2, above, row], bitmap.width(), &mut coder);
         }
         (above2, above) = (above, row);
     }
     coder.finish()
 }
 
-/// Pixels read at a time.
-const CHUNK: usize = 8;
-
-/// Runs gathered before they are coded: few enough to stay in the cache, and
-/// to keep a huge row from taking a huge buffer.
-const BUFFER: usize = 4096;
-
-/// Code the pixels of a row, given the two rows above it. `runs` is a buffer.
-///
-/// A context is made of pixels already coded: five on the second row above,
-/// seven on the row above, four on the row itself.
-fn encode_row(rows: [&[u64]; 3], width: usize, runs: &mut [Run], coder: &mut ArithmeticCoder) {
+/// Code the pixels of a row, given the two rows above it.
+fn encode_row(rows: [&[u64]; 3], width: usize, coder: &mut ArithmeticCoder) {
     // The current word of each row, between its two neighbours.
     let mut words = rows.map(|row| [0, 0, row[0]]);
-    let (mut count, mut read) = (0, 0);
+    let mut read = 0;
     for i in 0..rows[0].len() {
-        if count >= BUFFER {
-            coder.encode(&runs[..count]);
-            count = 0;
-        }
         for (words, row) in words.iter_mut().zip(rows) {
             *words = [words[1], words[2], row.get(i + 1).copied().unwrap_or(0)];
         }
@@ -94,54 +78,42 @@ fn encode_row(rows: [&[u64]; 3], width: usize, runs: &mut [Run], coder: &mut Ari
         }
         while busy != 0 {
             let start = busy.leading_zeros() as usize;
-            busy |= !(!0 >> start);
-            let end = busy.leading_ones() as usize;
-            busy = if end == 64 { 0 } else { busy & !0 >> end };
-
+            let length = ((busy << start).leading_ones() as usize).min(AT_ONCE);
+            busy &= !0 >> 1 >> (start + length - 1);
             // All that was skipped is paper surrounded by paper.
-            count += blank_runs(first + start - read, &mut runs[count..]);
-            read = first + end;
-            // Whole chunks, which the compiler vectorizes. What the last one
-            // has in excess is overwritten.
-            for x in (start..end).step_by(CHUNK) {
-                let above2 = around(above2, x) << 11;
-                let above = around(above, x) << 5;
-                let row = around(row, x) >> 3;
-                let chunk = &mut runs[count + x - start..][..CHUNK];
-                for (i, run) in chunk.iter_mut().enumerate() {
-                    let shift = 8 - i as u32;
-                    *run = ONE
-                        | above2 >> shift & 0x1F000
-                        | above >> shift & 0x00FE0
-                        | row >> shift & 0x0001F;
-                }
-            }
-            count += end - start;
+            coder.repeat(0, first + start - read);
+            read = first + start + length;
+            coder.encode(symbols(words.map(|row| around(row, start)), length));
         }
     }
-    count += blank_runs(width - read, &mut runs[count..]);
-    coder.encode(&runs[..count]);
+    coder.repeat(0, width - read);
 }
 
-/// Write runs of paper surrounded by paper, and return how many it took.
+/// Pixels whose contexts fit in what [`around`] returns.
+const AT_ONCE: usize = 56;
+
+/// Pixels in a row with their contexts, given the three rows [`around`] them.
+///
+/// A context is made of pixels already coded: five on the second row above,
+/// seven on the row above, four on the row itself.
 #[inline(always)]
-fn blank_runs(mut pixels: usize, runs: &mut [Run]) -> usize {
-    let mut count = 0;
-    while pixels > MOST {
-        runs[count] = MOST as u32 * ONE;
-        pixels -= MOST;
-        count += 1;
-    }
-    runs[count] = pixels as u32 * ONE;
-    count + usize::from(pixels > 0)
+fn symbols(rows: [u64; 3], count: usize) -> impl Iterator<Item = Symbol> {
+    let [mut above2, mut above, mut row] = rows;
+    (0..count).map(move |_| {
+        let symbol = above2 >> 57 << 12 & 0x1F000 | above >> 56 << 5 & 0x00FE0 | row >> 59;
+        above2 <<= 1;
+        above <<= 1;
+        row <<= 1;
+        symbol as Symbol
+    })
 }
 
-/// Sixteen pixels, from the fourth before `x`.
+/// 64 pixels, from the fourth before `x`.
 #[inline(always)]
-fn around([before, word, after]: [u64; 3], x: usize) -> u32 {
+fn around([before, word, after]: [u64; 3], x: usize) -> u64 {
     let from_before = before << 60 | word >> 4;
     let from_word = word << 60 | after >> 4;
-    ((from_before << x | from_word >> 1 >> (63 - x)) >> 48) as u32
+    from_before << x | from_word >> 1 >> (63 - x)
 }
 
 /// The pixels that are ink or have some in their context.
@@ -229,9 +201,9 @@ mod tests {
         // Rare dots bring the coder to its most confident state, in which it
         // takes many pixels at a time.
         assert_round_trip(3000, 200, |x, y| x == y * 13 % 2999);
-        // Longer than a run can be.
+        // Longer than is coded at once.
         assert_round_trip(100_000, 3, |x, y| x == 70_000 || (x, y) == (99_999, 1));
-        assert_round_trip(4 * MOST, 2, |x, _| x == 2 * MOST);
+        assert_round_trip(4 * 0x8000, 2, |x, _| x == 2 * 0x8000);
     }
 
     #[test]

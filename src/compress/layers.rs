@@ -24,6 +24,7 @@ use super::overprint::find_overprint;
 use super::raster::{Plane, Raster};
 use super::rectangles::{Zones, rectangles};
 use super::scan::ScanCells;
+use super::settle::settle;
 use super::specks::leave_faint_specks;
 
 /// How finely the layers are stored.
@@ -81,8 +82,10 @@ impl Analysis {
     /// Look for the ink of a page scanned at `dpi`.
     pub(super) fn new(page: &Raster, dpi: f64) -> Self {
         let contrast = contrast_with_paper(page, dpi);
-        let mut ink = find_ink(&contrast, dpi).despeckled();
+        let (ink, limits) = find_ink(&contrast, dpi);
+        let mut ink = ink.despeckled();
         leave_faint_specks(&mut ink, &contrast, dpi);
+        settle(&mut ink, &contrast, &limits);
         let overprint = find_overprint(page, &contrast, &ink, dpi);
         let apart = overprint.as_ref().map(|(apart, _)| apart);
         Self {
@@ -294,7 +297,7 @@ mod tests {
             pixel.fill((paper + grain).clamp(0, 255) as u8);
         }
         let contrast = contrast_with_paper(&page, 200.0);
-        let mut ink = find_ink(&contrast, 200.0).despeckled();
+        let mut ink = find_ink(&contrast, 200.0).0.despeckled();
         leave_faint_specks(&mut ink, &contrast, 200.0);
         let ink = ink.to_pixels();
         let text = text_page();

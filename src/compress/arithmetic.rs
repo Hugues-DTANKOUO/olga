@@ -2,17 +2,17 @@
 //!
 //! It learns how likely ink is in each context, and spends the less on a
 //! pixel the more likely it was.
+//!
+//! The message is one long binary number, of which every pixel narrows the
+//! interval. The standard writes it byte by byte, and mixes in the bits it
+//! stuffs after the bytes 0xFF. Here the number is computed first and stuffed
+//! at the end: that leaves little to do for each pixel, and carries are
+//! ordinary carries.
 
 use std::hint::select_unpredictable;
 
-/// What the coder is given: equal pixels with the same context, in one
-/// number. The lowest bit is the pixel, the 16 above it are the context, and
-/// the 15 highest count the pixels.
-pub(super) type Run = u32;
-
-/// One pixel in a [`Run`], and as many as it can hold.
-pub(super) const ONE: Run = 1 << 17;
-pub(super) const MOST: usize = 0x7FFF;
+/// A pixel in the lowest bit, its context in the 16 above it.
+pub(super) type Symbol = u32;
 
 /// Probability estimate, and the states that follow a likely and an unlikely
 /// symbol (table E.1).
@@ -44,138 +44,228 @@ const STATES: [State; 47] = {
     ]
 };
 
-/// A [`State`] with the likely symbol, which is the lowest bit of the numbers
-/// of the states here.
-#[derive(Clone, Copy)]
-struct Step {
-    probability: u16,
-    likely: u8,
-    unlikely: u8,
-}
+/// A [`State`] in one number: the probability of the unlikely symbol in the 16
+/// high bits, the number of the state in the low ones. The likely symbol is
+/// the lowest bit of this number.
+type Estimate = u32;
 
-/// More of them than there are, so that seven bits are always a valid index.
-const STEPS: [Step; 128] = {
-    let unused = Step {
-        probability: 1,
-        likely: 0,
-        unlikely: 0,
-    };
-    let mut steps = [unused; 128];
+/// The estimates that follow a likely and an unlikely symbol. There are more
+/// than there are states, so that seven bits are always a valid index.
+const NEXT: [[Estimate; 2]; 128] = {
+    const fn estimate(state: u8, symbol: u8) -> Estimate {
+        STATES[state as usize].probability << 16 | (state * 2 + symbol) as u32
+    }
+    let mut next = [[estimate(0, 0); 2]; 128];
     let mut i = 0;
     while i < 2 * STATES.len() {
         let state = &STATES[i / 2];
         let symbol = i as u8 % 2;
-        steps[i] = Step {
-            probability: state.probability as u16,
-            likely: state.likely * 2 + symbol,
-            unlikely: state.unlikely * 2 + (symbol ^ state.switch as u8),
-        };
+        next[i] = [
+            estimate(state.likely, symbol),
+            estimate(state.unlikely, symbol ^ state.switch as u8),
+        ];
         i += 1;
     }
-    steps
+    next
 };
 
-/// The MQ coder of annex E, with the register names of the standard.
+/// The interval the message lies in.
+#[derive(Clone, Copy)]
+struct Interval {
+    /// Its width, from 0x8000 to 0xFFFF between two symbols.
+    width: u32,
+    /// Its lower end: the bits not written yet.
+    low: u64,
+    /// How many bits of `low` are above the 16 that `width` can still change.
+    settled: u32,
+}
+
+/// The MQ coder of annex E.
 pub(super) struct ArithmeticCoder {
-    a: u32,
-    c: u32,
-    ct: u32,
-    /// Index in [`STEPS`] of each context.
-    contexts: Box<[u8; 1 << 16]>,
-    /// Output, after one placeholder byte that never reaches the stream.
-    out: Vec<u8>,
+    interval: Interval,
+    /// Estimate of each context.
+    contexts: Box<[Estimate; 1 << 16]>,
+    number: Number,
 }
 
 impl ArithmeticCoder {
     pub(super) fn new() -> Self {
         Self {
-            a: 0x8000,
-            c: 0,
-            ct: 12,
-            contexts: Box::new([0; 1 << 16]),
-            out: vec![0],
+            interval: Interval {
+                width: 0x8000,
+                low: 0,
+                settled: 0,
+            },
+            contexts: Box::new([STATES[0].probability << 16; 1 << 16]),
+            number: Number(Vec::new()),
         }
     }
 
-    pub(super) fn encode(&mut self, runs: &[Run]) {
-        // Copies stay in registers during the loop.
-        let (mut a, mut c, mut ct) = (self.a, self.c, self.ct);
-        for &run in runs {
-            let context = &mut self.contexts[(run >> 1 & 0xFFFF) as usize];
-            let mut count = run >> 17;
-            while count > 0 {
-                let step = STEPS[usize::from(*context & 0x7F)];
-                let q = u32::from(step.probability);
-                let unlikely = run & 1 != u32::from(*context & 1);
-                if !unlikely {
-                    // While the interval stays large enough, all a likely
-                    // symbol does is to leave a part of it: often the whole
-                    // run is coded at once.
-                    let rest = a.wrapping_sub(q * count) as i32;
-                    if rest >= 0x8000 {
-                        a = rest as u32;
-                        c += q * count;
-                        break;
-                    }
-                    if count > 1 {
-                        let quick = (a - 0x8000) / q;
-                        a -= q * quick;
-                        c += q * quick;
-                        count -= quick;
-                    }
-                }
-                count -= 1;
-                *context = select_unpredictable(unlikely, step.unlikely, step.likely);
-                // The larger part of the interval goes to the likely symbol.
-                a -= q;
-                let upper = (a < q) == unlikely;
-                c += select_unpredictable(upper, q, 0);
-                a = select_unpredictable(upper, a, q);
-                // Double the interval until it is large enough again.
-                let mut shift = a.leading_zeros() - 16;
-                a <<= shift;
-                while shift >= ct {
-                    shift -= ct;
-                    (c, ct) = byte_out(c << ct, &mut self.out);
-                }
-                c <<= shift;
-                ct -= shift;
+    #[inline(always)]
+    pub(super) fn encode(&mut self, symbols: impl Iterator<Item = Symbol>) {
+        // A copy stays in registers during the loop.
+        let mut interval = self.interval;
+        for symbol in symbols {
+            let estimate = &mut self.contexts[(symbol >> 1 & 0xFFFF) as usize];
+            let unlikely = *estimate >> 16;
+            let rest = interval.width - unlikely;
+            // Three cases rather than two: a processor guesses each of these
+            // tests better than it would guess both together.
+            if (*estimate ^ symbol) & 1 != 0 {
+                interval = interval.narrow::<true>(estimate, &mut self.number);
+            } else if rest < 0x8000 {
+                interval = interval.narrow::<false>(estimate, &mut self.number);
+            } else {
+                interval.width = rest;
+                interval.low += u64::from(unlikely);
             }
         }
-        (self.a, self.c, self.ct) = (a, c, ct);
+        self.interval = interval;
+    }
+
+    /// Code the same symbol many times.
+    #[inline(always)]
+    pub(super) fn repeat(&mut self, symbol: Symbol, count: usize) {
+        // While the interval stays large enough, all a likely symbol does is
+        // to leave a part of it: most often all are coded at once.
+        let estimate = self.contexts[(symbol >> 1 & 0xFFFF) as usize];
+        let unlikely = u64::from(estimate >> 16) * count as u64;
+        let slack = u64::from(self.interval.width - 0x8000);
+        if (estimate ^ symbol) & 1 == 0 && count < 0x8000 && unlikely <= slack {
+            self.interval.width -= unlikely as u32;
+            self.interval.low += unlikely;
+        } else {
+            self.repeat_with_care(symbol, count);
+        }
+    }
+
+    #[inline(never)]
+    fn repeat_with_care(&mut self, symbol: Symbol, mut count: usize) {
+        let estimate = &mut self.contexts[(symbol >> 1 & 0xFFFF) as usize];
+        let mut interval = self.interval;
+        while count > 0 {
+            if (*estimate ^ symbol) & 1 != 0 {
+                interval = interval.narrow::<true>(estimate, &mut self.number);
+                count -= 1;
+                continue;
+            }
+            let unlikely = *estimate >> 16;
+            let quick = ((interval.width - 0x8000) / unlikely) as usize;
+            let quick = quick.min(count);
+            interval.width -= unlikely * quick as u32;
+            interval.low += u64::from(unlikely * quick as u32);
+            count -= quick;
+            if count > 0 {
+                interval = interval.narrow::<false>(estimate, &mut self.number);
+                count -= 1;
+            }
+        }
+        self.interval = interval;
     }
 
     pub(super) fn finish(mut self) -> Vec<u8> {
-        let mut c = self.c | 0xFFFF;
-        if c >= self.c + self.a {
-            c -= 0x8000;
+        let Interval {
+            width,
+            low,
+            settled,
+        } = self.interval;
+        // Of the numbers of the interval, one that ends with bits set: the
+        // decoder reads such bits past the end.
+        let mut end = low | 0x7FFF;
+        if end >= low + u64::from(width) {
+            end -= 0x8000;
         }
-        let (c, ct) = byte_out(c << self.ct, &mut self.out);
-        byte_out(c << ct, &mut self.out);
-        if self.out.last() == Some(&0xFF) {
-            self.out.pop();
-        }
-        self.out.extend([0xFF, 0xAC]);
-        self.out.remove(0);
-        self.out
+        // Only the first of these 16 bits is needed: ones follow. The standard
+        // writes at least six, and some readers complain about a byte more.
+        let bits = self.number.0.len() * 32 + settled as usize + 6;
+        let end = end << (32 - settled);
+        self.number.push(end >> 16);
+        self.number.push(end << 16 & 0xFFFF_0000);
+        self.number.stuffed(bits)
     }
 }
 
-/// Move a byte out of the register `c`, with a stuffed bit after 0xFF so that
-/// a later carry cannot ripple through it. Returns `c` and `ct`.
-#[inline(never)]
-fn byte_out(mut c: u32, out: &mut Vec<u8>) -> (u32, u32) {
-    let mut last = 0xFF;
-    if let Some(byte) = out.last_mut() {
-        let carry = c >> 27 & u32::from(*byte != 0xFF);
-        c -= carry << 27;
-        *byte += carry as u8;
-        last = *byte;
+impl Interval {
+    /// Keep the part of a symbol after which the interval is too small, double
+    /// it until it is large enough again, and learn from the symbol.
+    #[inline(always)]
+    fn narrow<const UNLIKELY: bool>(self, estimate: &mut Estimate, number: &mut Number) -> Self {
+        let part = *estimate >> 16;
+        *estimate = NEXT[(*estimate & 0x7F) as usize][usize::from(UNLIKELY)];
+        let rest = self.width - part;
+        // The larger part of the interval goes to the likely symbol.
+        let upper = (rest < part) == UNLIKELY;
+        let low = self.low + u64::from(select_unpredictable(upper, part, 0));
+        let width = select_unpredictable(upper, rest, part);
+        let shift = width.leading_zeros() - 16;
+        let next = Self {
+            width: width << shift,
+            low: low << shift,
+            settled: self.settled + shift,
+        };
+        if next.settled < 32 {
+            return next;
+        }
+        let kept = next.settled - 16;
+        number.push(next.low >> kept);
+        Self {
+            low: next.low & ((1 << kept) - 1),
+            settled: next.settled - 32,
+            ..next
+        }
     }
-    let ct = if last == 0xFF { 7 } else { 8 };
-    let kept = 27 - ct;
-    out.push((c >> kept) as u8);
-    (c & ((1 << kept) - 1), ct)
+}
+
+/// The digits of the message, 32 bits at a time.
+struct Number(Vec<u32>);
+
+impl Number {
+    /// Append 32 bits. The one above them is a carry.
+    #[inline(never)]
+    fn push(&mut self, bits: u64) {
+        if bits >> 32 != 0 {
+            self.carry();
+        }
+        self.0.push(bits as u32);
+    }
+
+    fn carry(&mut self) {
+        for digits in self.0.iter_mut().rev() {
+            *digits = digits.wrapping_add(1);
+            if *digits != 0 {
+                break;
+            }
+        }
+    }
+
+    /// The first `bits` bits as the standard stores them: without the very
+    /// first, always 0, with a 0 stuffed after every byte 0xFF, and the
+    /// marker of the end.
+    fn stuffed(&self, bits: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(bits / 8 + bits / 512 + 8);
+        let mut digits = self.0.iter();
+        let (mut waiting, mut count) = (0u64, 0);
+        let mut left = bits - 1;
+        let mut last = 0;
+        waiting |= u64::from(digits.next().copied().unwrap_or(0));
+        count += 31;
+        while left > 0 {
+            if count < 8 {
+                waiting = waiting << 32 | u64::from(digits.next().copied().unwrap_or(0));
+                count += 32;
+            }
+            let taken = if last == 0xFF { 7 } else { 8 };
+            count -= taken;
+            last = (waiting >> count) as u8 & (0xFF >> (8 - taken));
+            out.push(last);
+            left = left.saturating_sub(taken);
+        }
+        if last == 0xFF {
+            out.pop();
+        }
+        out.extend([0xFF, 0xAC]);
+        out
+    }
 }
 
 #[cfg(test)]
@@ -269,21 +359,34 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn a_run_is_coded_as_its_pixels_one_by_one() {
-        // Runs from one pixel to thousands, some of them interrupted by an
-        // unlikely pixel, so that they meet every state.
+    fn repeating_a_symbol_is_coding_it_many_times() {
+        // From one time to thousands, with an unlikely symbol now and then, so
+        // that they meet every state.
         let mut noise = 1u32;
         let mut long = ArithmeticCoder::new();
         let mut short = ArithmeticCoder::new();
         for i in 0..3000 {
             noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            let count = (noise >> 17) >> (i % 15);
-            let run = (noise >> 8 & 3) << 1 | u32::from(noise >> 12 & 63 == 0);
-            long.encode(&[(count * ONE) | run]);
-            for _ in 0..count {
-                short.encode(&[ONE | run]);
-            }
+            let count = ((noise >> 17) >> (i % 15)) as usize;
+            let symbol = (noise >> 8 & 3) << 1 | u32::from(noise >> 12 & 63 == 0);
+            long.repeat(symbol, count);
+            short.encode(std::iter::repeat_n(symbol, count));
         }
         assert!(long.finish() == short.finish());
+    }
+
+    #[test]
+    fn a_carry_goes_as_far_as_it_must() {
+        let mut number = Number(vec![0x1234_5678, u32::MAX, u32::MAX]);
+        number.push(1 << 32 | 7);
+        assert_eq!(number.0, [0x1234_5679, 0, 0, 7]);
+    }
+
+    #[test]
+    fn a_zero_is_stuffed_after_every_full_byte() {
+        // The first bit is left out: what follows is 0xFF, then 0x80 of which
+        // the seven bits after the stuffed one are 0x40.
+        let number = Number(vec![0x7FC0_0000]);
+        assert_eq!(number.stuffed(17), [0xFF, 0x40, 0x00, 0xFF, 0xAC]);
     }
 }

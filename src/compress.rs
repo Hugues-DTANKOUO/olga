@@ -58,11 +58,13 @@ mod replacement;
 mod resample;
 mod save;
 mod scan;
+mod settle;
 mod shorten;
 mod specks;
 mod streams;
 mod stretch;
 mod sums;
+mod surroundings;
 mod windows;
 mod words;
 

@@ -61,7 +61,7 @@ fn subtract_paper(values: &mut [u8], paper: &[u8]) {
 ///
 /// It also stands out from the grain of the paper, which is strong on a gray
 /// or tinted background.
-pub(super) fn find_ink(contrast: &Plane, dpi: f64) -> Bitmap {
+pub(super) fn find_ink(contrast: &Plane, dpi: f64) -> (Bitmap, Limits) {
     /// Where nothing reaches this contrast there is no ink.
     const FAINTEST_INK: u8 = 42;
     /// Contrasts an edge may be cut at.
@@ -79,7 +79,7 @@ pub(super) fn find_ink(contrast: &Plane, dpi: f64) -> Bitmap {
     calm.values.iter_mut().for_each(|peak| *peak = !*peak);
     let calm = calm.maximum(PAPER_NEARBY);
     let strongest = peaks.maximum(1);
-    let threshold: Vec<u8> = strongest
+    let values = strongest
         .values
         .iter()
         .zip(&calm.values)
@@ -93,16 +93,36 @@ pub(super) fn find_ink(contrast: &Plane, dpi: f64) -> Bitmap {
             }
         })
         .collect();
+    let limits = Limits {
+        step,
+        across: strongest.width,
+        values,
+    };
     let mut ink = Bitmap::blank(contrast.width, contrast.height);
-    let mut limits = vec![0; (strongest.width + 1) * step.max(WIDEST_BLOCK)];
+    let mut spread_limits = vec![0; (limits.across + 1) * step.max(WIDEST_BLOCK)];
     for (y, line) in contrast.values.chunks_exact(contrast.width).enumerate() {
         if y % step == 0 {
-            let line = &threshold[y / step * strongest.width..][..strongest.width];
-            spread(line, step, &mut limits);
+            spread(limits.row(y), step, &mut spread_limits);
         }
-        above(line, &limits, ink.row_mut(y));
+        above(line, &spread_limits, ink.row_mut(y));
     }
-    ink
+    (ink, limits)
+}
+
+/// The contrast above which a pixel is ink, for each square block of a page.
+pub(super) struct Limits {
+    /// Side of a block.
+    pub(super) step: usize,
+    /// Blocks in a row.
+    pub(super) across: usize,
+    pub(super) values: Vec<u8>,
+}
+
+impl Limits {
+    /// The limits of the blocks that hold row `y`.
+    pub(super) fn row(&self, y: usize) -> &[u8] {
+        &self.values[y / self.step * self.across..][..self.across]
+    }
 }
 
 /// Side of the blocks a page is cut into to look for its paper.
