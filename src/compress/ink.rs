@@ -62,10 +62,6 @@ fn subtract_paper(values: &mut [u8], paper: &[u8]) {
 /// It also stands out from the grain of the paper, which is strong on a gray
 /// or tinted background.
 pub(super) fn find_ink(contrast: &Plane, dpi: f64) -> (Bitmap, Limits) {
-    /// Where nothing reaches this contrast there is no ink.
-    const FAINTEST_INK: u8 = 42;
-    /// Contrasts an edge may be cut at.
-    const EDGES: (u8, u8) = (20, 90);
     /// How many times the grain of the calmest block ink exceeds. The grain
     /// of the other blocks reaches two or three times as far.
     const ABOVE_GRAIN: u32 = 4;
@@ -78,26 +74,18 @@ pub(super) fn find_ink(contrast: &Plane, dpi: f64) -> (Bitmap, Limits) {
     let mut calm = peaks.clone();
     calm.values.iter_mut().for_each(|peak| *peak = !*peak);
     let calm = calm.maximum(PAPER_NEARBY);
-    let strongest = peaks.maximum(1);
-    let values = strongest
+    let grain = calm
         .values
         .iter()
-        .zip(&calm.values)
-        .map(|(&strongest, &calm)| match strongest {
-            0..FAINTEST_INK => u8::MAX,
-            _ => {
-                let edge = u32::from(strongest) * 42 / 100;
-                let grain = u32::from(!calm) * ABOVE_GRAIN;
-                edge.max(grain)
-                    .clamp(u32::from(EDGES.0), u32::from(EDGES.1)) as u8
-            }
-        })
+        .map(|&calm| (u32::from(!calm) * ABOVE_GRAIN).min(STRONGEST_LIMIT.into()) as u8)
         .collect();
-    let limits = Limits {
-        step,
-        across: strongest.width,
-        values,
-    };
+    let limits = Limits::new(&peaks, step, grain);
+    (ink_above(contrast, &limits), limits)
+}
+
+/// The pixels whose contrast is above the limit of their block.
+pub(super) fn ink_above(contrast: &Plane, limits: &Limits) -> Bitmap {
+    let step = limits.step;
     let mut ink = Bitmap::blank(contrast.width, contrast.height);
     let mut spread_limits = vec![0; (limits.across + 1) * step.max(WIDEST_BLOCK)];
     for (y, line) in contrast.values.chunks_exact(contrast.width).enumerate() {
@@ -106,8 +94,15 @@ pub(super) fn find_ink(contrast: &Plane, dpi: f64) -> (Bitmap, Limits) {
         }
         above(line, &spread_limits, ink.row_mut(y));
     }
-    (ink, limits)
+    ink
 }
+
+/// Where nothing reaches this contrast there is no ink.
+pub(super) const FAINTEST_INK: u8 = 42;
+
+/// Contrasts an edge may be cut at.
+const WEAKEST_LIMIT: u8 = 20;
+const STRONGEST_LIMIT: u8 = 90;
 
 /// The contrast above which a pixel is ink, for each square block of a page.
 pub(super) struct Limits {
@@ -116,9 +111,47 @@ pub(super) struct Limits {
     /// Blocks in a row.
     pub(super) across: usize,
     pub(super) values: Vec<u8>,
+    /// What the grain of the paper reaches in each block.
+    pub(super) grain: Vec<u8>,
 }
 
 impl Limits {
+    /// The limits for ink whose strongest contrast in each block is `peaks`.
+    pub(super) fn new(peaks: &Plane, step: usize, grain: Vec<u8>) -> Self {
+        let strongest = peaks.maximum(1);
+        let values = strongest
+            .values
+            .iter()
+            .zip(&grain)
+            .map(|(&strongest, &grain)| match strongest {
+                0..FAINTEST_INK => u8::MAX,
+                _ => {
+                    let edge = (u32::from(strongest) * 42 / 100) as u8;
+                    edge.max(grain).clamp(WEAKEST_LIMIT, STRONGEST_LIMIT)
+                }
+            })
+            .collect();
+        Self {
+            step,
+            across: strongest.width,
+            values,
+            grain,
+        }
+    }
+
+    /// The same blocks with another limit for each, except where there is no
+    /// ink at all.
+    pub(super) fn replaced(&self, limit: impl Fn(usize) -> u8) -> Self {
+        let values = self.values.iter().enumerate();
+        Self {
+            values: values
+                .map(|(i, &old)| if old == u8::MAX { old } else { limit(i) })
+                .collect(),
+            grain: Vec::new(),
+            ..*self
+        }
+    }
+
     /// The limits of the blocks that hold row `y`.
     pub(super) fn row(&self, y: usize) -> &[u8] {
         &self.values[y / self.step * self.across..][..self.across]

@@ -76,7 +76,7 @@ impl Stencils {
         let overprint = analysis.overprint.as_ref();
         Self {
             ink: stencil(&analysis.ink),
-            overprint: overprint.map(|(bitmap, color)| (stencil(bitmap), color.clone())),
+            overprint: overprint.map(|over| (stencil(&over.text), over.color.clone())),
         }
     }
 }

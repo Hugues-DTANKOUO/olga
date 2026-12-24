@@ -51,6 +51,7 @@ mod layers;
 mod outlook;
 mod overprint;
 mod painting;
+mod pale;
 mod placement;
 mod raster;
 mod rectangles;

@@ -20,7 +20,8 @@ use super::bitmap::Bitmap;
 use super::compare::{Painted, differing_zones};
 use super::ink::{contrast_with_paper, find_ink};
 use super::jpeg::{self, Colors};
-use super::overprint::find_overprint;
+use super::overprint::{Overprint, find_overprint};
+use super::pale::add_pale_ink;
 use super::raster::{Plane, Raster};
 use super::rectangles::{Zones, rectangles};
 use super::scan::ScanCells;
@@ -69,9 +70,7 @@ pub(super) struct Layers {
 /// can be stored in several levels of detail without looking for it again.
 pub(super) struct Analysis {
     pub(super) ink: Bitmap,
-    /// Dark text over a coloured stamp, and its colour. The colours of the
-    /// ink are too coarse to tell the two apart.
-    pub(super) overprint: Option<(Bitmap, Vec<u8>)>,
+    pub(super) overprint: Option<Overprint>,
     contrast: Plane,
     /// The ink and its soft edges, which stay out of the paper.
     near_ink: Bitmap,
@@ -86,8 +85,9 @@ impl Analysis {
         let mut ink = ink.despeckled();
         leave_faint_specks(&mut ink, &contrast, dpi);
         settle(&mut ink, &contrast, &limits);
+        add_pale_ink(&mut ink, &contrast, &limits, dpi);
         let overprint = find_overprint(page, &contrast, &ink, dpi);
-        let apart = overprint.as_ref().map(|(apart, _)| apart);
+        let apart = overprint.as_ref().map(|over| &over.text);
         Self {
             near_ink: ink.dilated(scaled(2.0, dpi)),
             scan: ScanCells::new(page, dpi, &ink, apart),
@@ -105,7 +105,7 @@ impl Analysis {
         settings: &LayerSettings,
     ) -> Option<Layers> {
         let over = self.overprint.as_ref();
-        let apart = over.map(|(apart, _)| apart);
+        let apart = over.map(|over| over.edges.as_ref().unwrap_or(&over.text));
         let paper = average_paper(page, &self.near_ink, settings.paper_dpi / dpi);
         let scale = settings.color_dpi / dpi;
         let ink_colors = average_ink(page, &self.contrast, &self.ink, apart, scale);
@@ -117,7 +117,7 @@ impl Analysis {
             paper: &painted_paper,
             colors: &painted_colors,
             ink: &self.ink,
-            apart: over.map(|(apart, color)| (apart, &color[..])),
+            apart: over.map(|over| (&over.text, &over.color[..])),
             ink_tolerance: settings.ink_tolerance,
         };
         let differing = differing_zones(page, &self.scan, &painted);
@@ -339,7 +339,7 @@ mod tests {
         }
         let overprint = Analysis::new(&page, 200.0).overprint;
         let in_stamp = |over: &Bitmap| over.to_pixels()[210 * 800..410 * 800].contains(&1);
-        assert!(!overprint.is_some_and(|(over, _)| in_stamp(&over)));
+        assert!(!overprint.is_some_and(|over| in_stamp(&over.text)));
     }
 
     #[test]
@@ -353,9 +353,57 @@ mod tests {
                 }
             }
         }
-        let (over, color) = Analysis::new(&page, 200.0).overprint.unwrap();
-        assert!(over.count() > 500);
-        assert!(color.iter().all(|&c| c < 90), "{color:?}");
+        let over = Analysis::new(&page, 200.0).overprint.unwrap();
+        assert!(over.text.count() > 500);
+        assert!(over.color.iter().all(|&c| c < 90), "{:?}", over.color);
+    }
+
+    /// The page, with a stamp of upright bars as light as asked for under the
+    /// text.
+    fn stamped_page(gray: u8) -> Raster {
+        let mut page = text_page();
+        for y in 200..600 {
+            for x in 300..560 {
+                let i = (y * page.width + x) * 3;
+                if page.samples[i] > 100 && x % 13 < 7 {
+                    page.samples[i..i + 3].fill(gray);
+                }
+            }
+        }
+        page
+    }
+
+    #[test]
+    fn dark_text_across_a_gray_stamp_keeps_its_shade() {
+        for gray in [150, 175, 195] {
+            let page = stamped_page(gray);
+            let over = Analysis::new(&page, 200.0).overprint.unwrap();
+            assert!(over.text.count() > 500, "{gray}");
+            assert!(over.color.iter().all(|&c| c < 90), "{:?}", over.color);
+            assert!(over.edges.is_some());
+        }
+    }
+
+    #[test]
+    fn a_gray_stamp_is_not_darkened_by_the_text_across_it() {
+        let page = stamped_page(175);
+        let (parts, layers) = split(&page, 200.0).unwrap();
+        let (colors, painted) = (&layers.ink_colors, parts.overprint.unwrap());
+        let ink = parts.ink.to_pixels();
+        let text = painted.text.to_pixels();
+        let stored = jpeg::decode(&colors.jpeg, colors.width * colors.height).unwrap();
+        for y in 210..590 {
+            for x in (300..560).filter(|x| x % 13 == 3) {
+                let i = y * page.width + x;
+                if page.samples[i * 3] == 175 && text[i] == 0 {
+                    assert_eq!(ink[i], 1, "{x} {y}");
+                    let at = y * colors.height / page.height * colors.width
+                        + x * colors.width / page.width;
+                    let shade = stored.samples[at * stored.channels];
+                    assert!((145..=205).contains(&shade), "{x} {y} {shade}");
+                }
+            }
+        }
     }
 
     #[test]

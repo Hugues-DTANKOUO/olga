@@ -1,4 +1,4 @@
-//! Finds dark text printed under or over a coloured stamp.
+//! Finds dark text printed under or over a stamp, coloured or gray.
 
 use super::bitmap::Bitmap;
 use super::density::dense_places;
@@ -6,18 +6,31 @@ use super::layers::{contrast_row, scaled};
 use super::raster::{Plane, Raster};
 use super::words::each_pixel;
 
+/// Dark text over a stamp. The colours of the ink are too coarse to tell the
+/// two apart.
+pub(super) struct Overprint {
+    pub(super) text: Bitmap,
+    pub(super) color: Vec<u8>,
+    /// The text and its edges, when these are darker than the stamp and would
+    /// darken its colour.
+    pub(super) edges: Option<Bitmap>,
+}
+
 /// Find neutral dark text that crosses lighter or coloured ink.
 pub(super) fn find_overprint(
     page: &Raster,
     contrast: &Plane,
     ink: &Bitmap,
     dpi: f64,
-) -> Option<(Bitmap, Vec<u8>)> {
-    /// Share of the surroundings, out of 255, that light ink and coloured ink
-    /// take up in a stamp. Letters have light edges, but no coloured ones, so
-    /// a thin coloured line is enough to tell.
-    const LIGHT_NEARBY: u8 = 76;
-    const COLOR_NEARBY: u8 = 12;
+) -> Option<Overprint> {
+    /// All the letters whose shade the colours of the ink would mix with that
+    /// of a gray stamp are kept apart, in pixels at 200 dpi.
+    const GRAY_REACH: f64 = 18.0;
+    /// Shares of the surroundings, out of 255: a thin gray line is enough to
+    /// be close to a stamp, but a page has one only if it fills more than the
+    /// few pale letters of a blurred text somewhere.
+    const GRAY_NEARBY: u8 = 4;
+    const STAMP_NEARBY: u8 = 35;
     /// Dark specks inside a stamp are its own texture: text is denser.
     const TEXT_NEARBY: u8 = 30;
     let kinds = match page.channels {
@@ -29,35 +42,63 @@ pub(super) fn find_overprint(
     if kinds.light.count() < smallest_stamp {
         return None;
     }
-    let radius = scaled(9.0, dpi);
-    // The heart of the letters.
-    let mut heart = dense_places(&kinds.light, &kinds.dark, radius, LIGHT_NEARBY);
-    // Where the colour tells them from the stamp, take their gray edges too:
-    // what is neutral and touches a heart. The rest is a pale stamp.
-    let mut text;
-    if kinds.colored.count() < smallest_stamp {
-        text = heart;
-    } else {
-        text = dense_places(&kinds.colored, &kinds.neutral, radius, COLOR_NEARBY);
-        for y in 0..ink.height() {
-            let near_color = text.row(y).iter().zip(kinds.dark.row(y));
-            for (heart, (near_color, dark)) in heart.row_mut(y).iter_mut().zip(near_color) {
-                *heart |= near_color & dark;
-            }
+    let is_gray = kinds.colored.count() < smallest_stamp;
+    let text = if is_gray {
+        let light = away_from_letters(&kinds, dpi);
+        let reach = scaled(GRAY_REACH, dpi);
+        if dense_places(&light, &light, reach, STAMP_NEARBY).count() < smallest_stamp / 4 {
+            return None;
         }
-        let touching = heart.dilated(1);
-        for y in 0..ink.height() {
-            let hearts = heart.row(y).iter().zip(touching.row(y));
-            for (text, (heart, touching)) in text.row_mut(y).iter_mut().zip(hearts) {
-                *text = *text & touching | heart;
-            }
+        dense_places(&light, &kinds.dark, reach, GRAY_NEARBY)
+    } else {
+        text_over_color(&kinds, scaled(9.0, dpi))
+    };
+    let over = dense_places(&text, &text, scaled(2.0, dpi), TEXT_NEARBY);
+    (over.count() > 60).then(|| Overprint {
+        color: mean_color(page, contrast, &over),
+        edges: is_gray.then(|| over.dilated(scaled(1.0, dpi))),
+        text: over,
+    })
+}
+
+/// The letters that cross coloured ink. The colour tells their gray edges from
+/// the stamp: they are what is neutral and touches the heart of a letter. The
+/// rest is a pale stamp.
+fn text_over_color(kinds: &Kinds, radius: usize) -> Bitmap {
+    /// Share of the surroundings, out of 255, that light ink and coloured ink
+    /// take up in a stamp. Letters have light edges, but no coloured ones, so
+    /// a thin coloured line is enough to tell.
+    const LIGHT_NEARBY: u8 = 76;
+    const COLOR_NEARBY: u8 = 12;
+    let mut heart = dense_places(&kinds.light, &kinds.dark, radius, LIGHT_NEARBY);
+    let mut text = dense_places(&kinds.colored, &kinds.neutral, radius, COLOR_NEARBY);
+    for y in 0..text.height() {
+        let near_color = text.row(y).iter().zip(kinds.dark.row(y));
+        for (heart, (near_color, dark)) in heart.row_mut(y).iter_mut().zip(near_color) {
+            *heart |= near_color & dark;
         }
     }
-    let over = dense_places(&text, &text, scaled(2.0, dpi), TEXT_NEARBY);
-    (over.count() > 60).then(|| {
-        let color = mean_color(page, contrast, &over);
-        (over, color)
-    })
+    let touching = heart.dilated(1);
+    for y in 0..text.height() {
+        let hearts = heart.row(y).iter().zip(touching.row(y));
+        for (text, (heart, touching)) in text.row_mut(y).iter_mut().zip(hearts) {
+            *text = *text & touching | heart;
+        }
+    }
+    text
+}
+
+/// The places light ink fills, but for the letters: their edges and their thin
+/// parts are light as well.
+fn away_from_letters(kinds: &Kinds, dpi: f64) -> Bitmap {
+    let mut light = kinds.light.clone();
+    let letters = kinds.dark.dilated(scaled(2.0, dpi));
+    for y in 0..light.height() {
+        for (light, letters) in light.row_mut(y).iter_mut().zip(letters.row(y)) {
+            *light &= !letters;
+        }
+    }
+    dense_places(&light, &light, scaled(1.3, dpi), 128)
 }
 
 /// The pixels of ink, by what they look like.
