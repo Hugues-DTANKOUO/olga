@@ -26,11 +26,14 @@ pub(super) fn find_overprint(
     /// All the letters whose shade the colours of the ink would mix with that
     /// of a gray stamp are kept apart, in pixels at 200 dpi.
     const GRAY_REACH: f64 = 18.0;
-    /// Shares of the surroundings, out of 255: a thin gray line is enough to
-    /// be close to a stamp, but a page has one only if it fills more than the
+    /// Shares of the surroundings, out of 255: a few gray pixels are enough
+    /// to be close to a stamp, but a page has one only if it fills more than the
     /// few pale letters of a blurred text somewhere.
-    const GRAY_NEARBY: u8 = 4;
+    const GRAY_NEARBY: u8 = 1;
     const STAMP_NEARBY: u8 = 35;
+    /// Shares of a place that broad and thin strokes fill, out of 255.
+    const BROAD: u8 = 128;
+    const THIN: u8 = 50;
     /// Dark specks inside a stamp are its own texture: text is denser.
     const TEXT_NEARBY: u8 = 30;
     let kinds = match page.channels {
@@ -46,10 +49,13 @@ pub(super) fn find_overprint(
     let text = if is_gray {
         let light = away_from_letters(&kinds, dpi);
         let reach = scaled(GRAY_REACH, dpi);
-        if dense_places(&light, &light, reach, STAMP_NEARBY).count() < smallest_stamp / 4 {
+        let filled = |share| dense_places(&light, &light, scaled(1.3, dpi), share);
+        let broad = filled(BROAD);
+        if dense_places(&broad, &broad, reach, STAMP_NEARBY).count() < smallest_stamp / 4 {
             return None;
         }
-        dense_places(&light, &kinds.dark, reach, GRAY_NEARBY)
+        // On a page with a stamp, thin strokes belong to it as well.
+        dense_places(&filled(THIN), &kinds.dark, reach, GRAY_NEARBY)
     } else {
         text_over_color(&kinds, scaled(9.0, dpi))
     };
@@ -88,8 +94,7 @@ fn text_over_color(kinds: &Kinds, radius: usize) -> Bitmap {
     text
 }
 
-/// The places light ink fills, but for the letters: their edges and their thin
-/// parts are light as well.
+/// Light ink, but for the edges of the letters, which are light as well.
 fn away_from_letters(kinds: &Kinds, dpi: f64) -> Bitmap {
     let mut light = kinds.light.clone();
     let letters = kinds.dark.dilated(scaled(2.0, dpi));
@@ -98,7 +103,7 @@ fn away_from_letters(kinds: &Kinds, dpi: f64) -> Bitmap {
             *light &= !letters;
         }
     }
-    dense_places(&light, &light, scaled(1.3, dpi), 128)
+    light
 }
 
 /// The pixels of ink, by what they look like.

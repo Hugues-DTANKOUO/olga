@@ -385,6 +385,29 @@ mod tests {
     }
 
     #[test]
+    fn dark_text_across_the_thin_strokes_of_a_stamp_keeps_its_shade() {
+        let mut page = stamped_page(185);
+        let small = 700..800;
+        for y in small.clone() {
+            for x in 300..560 {
+                let i = (y * page.width + x) * 3;
+                if page.samples[i] > 100 && x % 9 == 0 {
+                    page.samples[i..i + 3].fill(185);
+                }
+            }
+        }
+        let parts = Analysis::new(&page, 200.0);
+        let text = parts.overprint.unwrap().text.to_pixels();
+        let letters: Vec<usize> = small
+            .flat_map(|y| (310..550).map(move |x| y * page.width + x))
+            .filter(|&i| page.samples[i * 3] < 100)
+            .collect();
+        let mixed = letters.iter().filter(|&&i| text[i] == 0).count();
+        // Some letters stand between two strokes.
+        assert!(mixed * 10 < letters.len(), "{mixed} of {}", letters.len());
+    }
+
+    #[test]
     fn a_gray_stamp_is_not_darkened_by_the_text_across_it() {
         let page = stamped_page(175);
         let (parts, layers) = split(&page, 200.0).unwrap();
