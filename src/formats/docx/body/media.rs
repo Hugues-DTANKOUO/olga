@@ -1,4 +1,5 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
+use std::sync::Arc;
 
 use crate::error::{Warning, WarningKind};
 use crate::formats::xml_utils::guess_image_format;
@@ -10,20 +11,20 @@ use super::state::{
     CellFinalizeWarningScope, DocxWarningContext, DrawingContext, ScopedIssueKind,
     ScopedIssueSummary, WarningScopeRef,
 };
-use super::tables::ActiveTableState;
+use super::tables::TableStack;
 use super::warnings::{
     docx_warning_scope, docx_warning_scope_location, media_ambiguity_story_scope,
     record_scoped_issue_summary,
 };
-use super::{ParagraphContext, PartContext};
+use super::{ParagraphContext, PartContext, PartMedia};
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_docx_image_for_relationship(
     relationship_id: &str,
-    media: &HashMap<String, Vec<u8>>,
-    current_drawing: Option<&DrawingContext>,
+    media: &PartMedia,
+    mut current_drawing: Option<&mut DrawingContext>,
     para_ctx: Option<&mut ParagraphContext>,
-    table_stack: &mut [ActiveTableState],
+    table_stack: &mut TableStack,
     primitives: &mut impl PrimitiveSink,
     source_order: &mut u64,
     current_page: u32,
@@ -56,13 +57,17 @@ pub(super) fn emit_docx_image_for_relationship(
         return;
     };
 
+    if let Some(drawing) = current_drawing.as_deref_mut() {
+        drawing.has_image = true;
+    }
+    let current_drawing = current_drawing.as_deref();
     let format = guess_image_format(data);
     let bbox = BoundingBox::new(0.1, *y_position, 0.8, 0.1);
     *y_position += 0.1;
     let mut prim = Primitive::reconstructed(
         PrimitiveKind::Image {
             format,
-            data: data.clone(),
+            data: Arc::clone(data),
             alt_text: current_drawing.and_then(|drawing| drawing.alt_text.clone()),
         },
         bbox,
@@ -122,7 +127,7 @@ pub(super) fn emit_docx_image_for_relationship(
 pub(super) fn emit_docx_ole_object(
     current_drawing: Option<&DrawingContext>,
     para_ctx: Option<&mut ParagraphContext>,
-    table_stack: &mut [ActiveTableState],
+    table_stack: &mut TableStack,
     primitives: &mut impl PrimitiveSink,
     source_order: &mut u64,
     current_page: u32,
@@ -134,12 +139,36 @@ pub(super) fn emit_docx_ole_object(
     warning_dedup_keys: &mut HashSet<String>,
     scoped_issue_summaries: &mut BTreeMap<String, ScopedIssueSummary>,
 ) {
+    let has_preview = current_drawing.is_some_and(|drawing| drawing.has_image);
+    let emitted = if has_preview {
+        "its preview picture only"
+    } else {
+        "a placeholder primitive"
+    };
+    let (scope_key, warning_scope) =
+        docx_warning_scope(table_stack, part_ctx, current_story_id, current_page);
+    warnings.push(Warning {
+        kind: WarningKind::UnsupportedElement,
+        message: format!("DOCX {warning_scope} contains an embedded OLE object; emitted {emitted}"),
+        page: Some(current_page),
+    });
+    record_scoped_issue_summary(
+        scoped_issue_summaries,
+        &scope_key,
+        &warning_scope,
+        current_page,
+        ScopedIssueKind::UnsupportedOlePlaceholder,
+    );
+    if has_preview {
+        return;
+    }
+
     let bbox = BoundingBox::new(0.1, *y_position, 0.8, 0.05);
     *y_position += 0.05;
     let mut prim = Primitive::reconstructed(
         PrimitiveKind::Image {
             format: ImageFormat::Unknown,
-            data: vec![],
+            data: Arc::default(),
             alt_text: current_drawing
                 .and_then(|drawing| drawing.alt_text.clone())
                 .or_else(|| Some("[Embedded OLE Object]".to_string())),
@@ -171,24 +200,6 @@ pub(super) fn emit_docx_ole_object(
     );
     *source_order += 1;
 
-    let (scope_key, warning_scope) =
-        docx_warning_scope(table_stack, part_ctx, current_story_id, current_page);
-    warnings.push(Warning {
-        kind: WarningKind::UnsupportedElement,
-        message: format!(
-            "DOCX {} contains an embedded OLE object; emitted a placeholder primitive",
-            warning_scope
-        ),
-        page: Some(current_page),
-    });
-    record_scoped_issue_summary(
-        scoped_issue_summaries,
-        &scope_key,
-        &warning_scope,
-        current_page,
-        ScopedIssueKind::UnsupportedOlePlaceholder,
-    );
-
     let (summary_scope_key, summary_scope_location) =
         media_ambiguity_story_scope(part_ctx, current_story_id, current_page);
     queue_docx_media_primitive(
@@ -217,7 +228,7 @@ pub(super) fn emit_docx_ole_object(
 fn queue_docx_media_primitive(
     prim: Primitive,
     para_ctx: Option<&mut ParagraphContext>,
-    table_stack: &mut [ActiveTableState],
+    table_stack: &mut TableStack,
     primitives: &mut impl PrimitiveSink,
     warnings: &mut Vec<Warning>,
     current_page: u32,
@@ -235,7 +246,7 @@ fn queue_docx_media_primitive(
             warning_dedup_keys,
         };
         table.finalize_current_cell_properties(&mut warning_ctx, finalize_scope);
-        table.push_pending_primitive(prim);
+        table_stack.emit(prim, primitives);
     } else {
         primitives.emit(prim);
     }

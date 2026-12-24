@@ -1,3 +1,4 @@
+use super::normalize::RawSegment;
 use super::pdf_segments::PdfSegment;
 use super::*;
 

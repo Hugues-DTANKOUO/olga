@@ -87,8 +87,6 @@ pub(crate) struct SheetNativeMetadata {
 /// Per-sheet processing context.
 #[derive(Debug)]
 pub(crate) struct SheetContext {
-    /// Sheet index (0-based), used as the "page" number in Primitives.
-    pub page: u32,
     /// Total number of rows with data (for Y normalization).
     pub total_rows: u32,
     /// Total number of columns with data (for X normalization).
@@ -101,49 +99,82 @@ pub(crate) struct SheetContext {
     pub hyperlinks: Vec<SheetHyperlink>,
     /// Cell comments resolved from either legacy or threaded parts.
     pub comments: BTreeMap<(u32, u32), String>,
-    /// Visible row count used for logical-grid normalization.
-    pub visible_rows: u32,
-    /// Visible column count used for logical-grid normalization.
-    pub visible_cols: u32,
-    visible_row_offsets: Vec<u32>,
-    visible_col_offsets: Vec<u32>,
+    merge_index: RowIndex,
+    hyperlink_index: RowIndex,
+    table_index: RowIndex,
+}
+
+/// Finds the ranges that cover a row without scanning all of them.
+///
+/// A sheet holds one lookup per cell and may declare thousands of merges, so
+/// a linear scan makes extraction quadratic.
+#[derive(Debug, Default)]
+struct RowIndex {
+    /// `(first_row, last_row, position)` sorted by first row.
+    ranges: Vec<(u32, u32, usize)>,
+    /// Greatest last row among `ranges[..=i]`: where a backward walk can stop.
+    reach: Vec<u32>,
+}
+
+impl RowIndex {
+    fn new(rows: impl Iterator<Item = (u32, u32)>) -> Self {
+        let mut ranges: Vec<_> = rows
+            .enumerate()
+            .map(|(position, (first, last))| (first, last, position))
+            .collect();
+        ranges.sort_unstable();
+        let reach = ranges
+            .iter()
+            .scan(0, |reach, &(_, last, _)| {
+                *reach = last.max(*reach);
+                Some(*reach)
+            })
+            .collect();
+        Self { ranges, reach }
+    }
+
+    /// Positions of the ranges covering `row`, in no particular order.
+    fn covering(&self, row: u32) -> impl Iterator<Item = usize> + '_ {
+        let end = self.ranges.partition_point(|&(first, _, _)| first <= row);
+        (0..end)
+            .rev()
+            .take_while(move |&i| self.reach[i] >= row)
+            .filter(move |&i| self.ranges[i].1 >= row)
+            .map(|i| self.ranges[i].2)
+    }
 }
 
 impl SheetContext {
-    /// Build a sheet context from raw dimensions and parsed SpreadsheetML metadata.
-    ///
-    /// OOXML `<row hidden="true"/>` and `<col hidden="true"/>` are
-    /// *UI-visibility* signals — they control whether Excel's grid hides
-    /// the row/column in the spreadsheet view — not authorial signals that
-    /// the values should be excluded from extraction. Mainstream readers
-    /// (`pandas.read_excel` via openpyxl, `calamine`, Apache POI,
-    /// LibreOffice's converters) surface hidden-cell values unconditionally,
-    /// because the values remain part of the workbook's data regardless of
-    /// whether they are rendered on screen. Treating `hidden="true"` as an
-    /// extraction filter silently drops authored content (e.g. a hidden
-    /// "GST/QST" column in a budget sheet) that every other extractor emits.
-    ///
-    /// The sheet context therefore ignores the hidden flags entirely:
-    /// positioning and emission treat every row and column as present,
-    /// offsets collapse to identity, and `visible_rows` == `total_rows`.
-    pub fn new(page: u32, total_rows: u32, total_cols: u32, metadata: SheetNativeMetadata) -> Self {
-        let total_rows = total_rows.max(1);
-        let total_cols = total_cols.max(1);
-        let row_offsets = (0..total_rows).collect();
-        let col_offsets = (0..total_cols).collect();
+    /// Hidden rows and columns are not special: `hidden` says how Excel draws
+    /// the grid, not that the values are gone. Every mainstream reader returns
+    /// them, and dropping them would silently lose authored content.
+    pub fn new(total_rows: u32, total_cols: u32, metadata: SheetNativeMetadata) -> Self {
+        let merge_index = RowIndex::new(
+            metadata
+                .merged
+                .iter()
+                .map(|m| (m.start_row, m.start_row + m.rowspan - 1)),
+        );
+        let hyperlink_index =
+            RowIndex::new(metadata.hyperlinks.iter().map(|h| (h.start_row, h.end_row)));
+
+        let table_index = RowIndex::new(
+            metadata
+                .native_tables
+                .iter()
+                .map(|t| (t.start_row, t.end_row)),
+        );
 
         Self {
-            page,
-            total_rows,
-            total_cols,
+            total_rows: total_rows.max(1),
+            total_cols: total_cols.max(1),
             merged: metadata.merged,
             native_tables: metadata.native_tables,
             hyperlinks: metadata.hyperlinks,
             comments: metadata.comments,
-            visible_rows: total_rows,
-            visible_cols: total_cols,
-            visible_row_offsets: row_offsets,
-            visible_col_offsets: col_offsets,
+            merge_index,
+            hyperlink_index,
+            table_index,
         }
     }
 
@@ -152,66 +183,63 @@ impl SheetContext {
         self.comments.get(&(row, col)).map(|s| s.as_str())
     }
 
+    fn merges_covering(&self, row: u32, col: u32) -> impl Iterator<Item = &MergedRange> {
+        self.merge_index
+            .covering(row)
+            .map(|i| &self.merged[i])
+            .filter(move |m| (m.start_col..m.start_col + m.colspan).contains(&col))
+    }
+
     /// Check if a cell at (row, col) is the top-left origin of a merge.
     /// Returns (rowspan, colspan) if merged, or (1, 1) if not.
+    ///
+    /// Hidden rows and columns count toward the span because they remain part
+    /// of the merge geometry.
     pub fn merge_span(&self, row: u32, col: u32) -> (u32, u32) {
-        for m in &self.merged {
-            if m.start_row == row && m.start_col == col {
-                return (m.rowspan, m.colspan);
-            }
-        }
-        (1, 1)
+        self.merges_covering(row, col)
+            .find(|m| (m.start_row, m.start_col) == (row, col))
+            .map_or((1, 1), |m| (m.rowspan, m.colspan))
     }
 
     /// Check if a cell is inside a merge but NOT the origin — should be skipped.
     pub fn is_merged_non_origin(&self, row: u32, col: u32) -> bool {
-        for m in &self.merged {
-            let in_range = row >= m.start_row
-                && row < m.start_row + m.rowspan
-                && col >= m.start_col
-                && col < m.start_col + m.colspan;
-            if in_range && (row != m.start_row || col != m.start_col) {
-                return true;
-            }
-        }
-        false
+        self.merges_covering(row, col)
+            .any(|m| (m.start_row, m.start_col) != (row, col))
     }
 
-    /// Logical-grid row position for a cell. Identity since hidden rows
-    /// participate in positioning (see [`SheetContext::new`]).
-    pub fn visible_row_position(&self, row: u32) -> u32 {
-        self.visible_row_offsets[row as usize]
-    }
-
-    /// Logical-grid column position for a cell. Identity since hidden columns
-    /// participate in positioning (see [`SheetContext::new`]).
-    pub fn visible_col_position(&self, col: u32) -> u32 {
-        self.visible_col_offsets[col as usize]
-    }
-
-    /// Logical-grid row span. Hidden rows count toward the span because
-    /// they remain part of the merge geometry.
-    pub fn visible_row_span(&self, _start_row: u32, rowspan: u32) -> u32 {
-        rowspan.max(1)
-    }
-
-    /// Logical-grid column span. Hidden columns count toward the span because
-    /// they remain part of the merge geometry.
-    pub fn visible_col_span(&self, _start_col: u32, colspan: u32) -> u32 {
-        colspan.max(1)
-    }
-
-    /// Resolve the native table containing a cell, if any.
-    pub fn native_table_for_cell(&self, row: u32, col: u32) -> Option<&NativeTable> {
-        self.native_tables
-            .iter()
-            .find(|table| table.contains(row, col))
+    /// Index of the declared table containing a cell.
+    pub fn native_table_at(&self, row: u32, col: u32) -> Option<usize> {
+        self.table_index
+            .covering(row)
+            .filter(|&i| self.native_tables[i].contains(row, col))
+            .min()
     }
 
     pub fn hyperlink_for_cell(&self, row: u32, col: u32) -> Option<&str> {
-        self.hyperlinks
-            .iter()
-            .find(|link| link.contains(row, col))
-            .map(|link| link.target.as_str())
+        // The first declared link wins where ranges overlap.
+        self.hyperlink_index
+            .covering(row)
+            .filter(|&i| self.hyperlinks[i].contains(row, col))
+            .min()
+            .map(|i| self.hyperlinks[i].target.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_index_agrees_with_a_linear_scan() {
+        let ranges = [(5, 5), (0, 9), (3, 4), (3, 3), (12, 20), (9, 12), (0, 0)];
+        let index = RowIndex::new(ranges.iter().copied());
+        for row in 0..25 {
+            let mut found: Vec<_> = index.covering(row).collect();
+            found.sort_unstable();
+            let expected: Vec<_> = (0..ranges.len())
+                .filter(|&i| (ranges[i].0..=ranges[i].1).contains(&row))
+                .collect();
+            assert_eq!(found, expected, "row {row}");
+        }
     }
 }

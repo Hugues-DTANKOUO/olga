@@ -2,13 +2,11 @@ use std::collections::{HashMap, HashSet};
 
 use pdf_oxide::PdfDocument;
 use pdf_oxide::extractors::text::ArtifactType;
-use pdf_oxide::layout::TextSpan as LayoutTextSpan;
 use unicode_normalization::UnicodeNormalization;
 
 use crate::error::{Warning, WarningKind};
-use crate::model::BoundingBox;
+use crate::model::{BoundingBox, PageDimensions, RawBox};
 
-use super::metadata;
 use super::tagged::TaggedPageContext;
 use super::types::TextSpan;
 
@@ -98,38 +96,19 @@ impl ArtifactSuppressionStats {
     }
 }
 
-/// Build the artifact suppression plan and optionally cache page-0 layout spans.
-///
-/// Returns `(plan, cached_page0_spans)`. The cached spans can be reused in the
-/// main decode loop to avoid a redundant `extract_spans(0)` call.
 pub(super) fn build_text_artifact_suppression_plan(
-    doc: &mut PdfDocument,
+    doc: &PdfDocument,
     tagged_context: &super::tagged::TaggedPdfContext,
+    page_dimensions: &[PageDimensions],
     warnings: &mut Vec<Warning>,
-) -> (TextArtifactSuppressionPlan, Option<Vec<LayoutTextSpan>>) {
+) -> TextArtifactSuppressionPlan {
     let mut plan = TextArtifactSuppressionPlan::default();
 
-    let page_count = match doc.page_count() {
-        Ok(page_count) => page_count,
-        Err(err) => {
-            warnings.push(Warning {
-                kind: WarningKind::PartialExtraction,
-                message: format!(
-                    "Failed to count PDF pages during artifact qualification: {}",
-                    err
-                ),
-                page: None,
-            });
-            return (plan, None);
-        }
-    };
-
     let mut heuristic_candidates = Vec::new();
-    let mut cached_page0_spans: Option<Vec<LayoutTextSpan>> = None;
 
-    for page_idx in 0..page_count {
+    for (page_idx, page_dims) in page_dimensions.iter().enumerate() {
         let page_num = page_idx as u32;
-        let page_dims = metadata::extract_page_dims(doc, page_idx, warnings);
+        let as_displayed = displayed_frame(page_dims);
         let spans = match doc.extract_spans(page_idx) {
             Ok(spans) => spans,
             Err(err) => {
@@ -153,13 +132,13 @@ pub(super) fn build_text_artifact_suppression_plan(
             let Some(text) = normalize_artifact_text(&span.text) else {
                 continue;
             };
-            let bbox = page_dims.normalize_bbox(
-                span.bbox.x,
-                span.bbox.y,
-                span.bbox.width,
-                span.bbox.height,
-                true,
-            );
+            let bbox = span.page_bbox();
+            let frame = if span.page_rotation_applied == 0 {
+                page_dims
+            } else {
+                &as_displayed
+            };
+            let bbox = frame.normalize_bbox(bbox.x, bbox.y, bbox.width, bbox.height, true);
             let Some(band) = classify_artifact_band(bbox) else {
                 continue;
             };
@@ -189,15 +168,26 @@ pub(super) fn build_text_artifact_suppression_plan(
                 });
             }
         }
-
-        // Cache page 0 spans (zero-copy move) for reuse in the main decode loop.
-        if page_idx == 0 {
-            cached_page0_spans = Some(spans);
-        }
     }
 
     add_repeated_tagged_residual_rules(&mut plan, &heuristic_candidates);
-    (plan, cached_page0_spans)
+    plan
+}
+
+/// The frame of a layout span whose box pdf_oxide has already turned along with
+/// its page: the media box with its sides swapped and its corner kept.
+fn displayed_frame(page_dims: &PageDimensions) -> PageDimensions {
+    let RawBox {
+        x,
+        y,
+        width,
+        height,
+    } = page_dims.media_box;
+    let (width, height) = match page_dims.rotation {
+        90 | 270 => (height, width),
+        _ => (width, height),
+    };
+    PageDimensions::new(RawBox::new(x, y, width, height), None, 0)
 }
 
 pub(super) fn add_repeated_tagged_residual_rules(

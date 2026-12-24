@@ -9,6 +9,8 @@ use crate::support::docx::{build_docx, build_docx_with_parts, build_docx_with_pa
 mod basic;
 #[path = "tables/content.rs"]
 mod content;
+#[path = "tables/grid.rs"]
+mod grid;
 #[path = "tables/merges.rs"]
 mod merges;
 #[path = "tables/nested.rs"]

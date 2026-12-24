@@ -43,6 +43,9 @@ from .olgadoc import (
 from .olgadoc import (
     __version__ as __version__,
 )
+from .olgadoc import (
+    compress_pdf as compress_pdf,
+)
 
 # ---------------------------------------------------------------------------
 # Enumerated literals
@@ -52,8 +55,9 @@ HealthLabel = Literal["ok", "degraded", "blocked"]
 FormatName = Literal["PDF", "DOCX", "XLSX", "HTML"]
 FormatHint = Literal["pdf", "docx", "docm", "xlsx", "xls", "html", "htm"]
 
+CompressionLevel = Literal["lossless", "balanced", "small"]
+
 HealthIssueKind = Literal[
-    "Encrypted",
     "EmptyContent",
     "DecodeFailed",
     "ApproximatePagination",
@@ -95,7 +99,12 @@ JsonElementType = Literal[
 
 
 class BoundingBox(TypedDict, total=False):
-    """Axis-aligned bounding box in page coordinates (points)."""
+    """Axis-aligned bounding box as fractions of the displayed page (0 to 1).
+
+    ``(0, 0)`` is the top-left corner of the page as a reader sees it, after
+    rotation. Multiply by ``width_pt`` and ``height_pt`` of
+    :attr:`Page.dimensions` to get points.
+    """
 
     x: Required[float]
     y: Required[float]
@@ -194,7 +203,7 @@ class ExtractedImage(TypedDict, total=False):
 class HealthIssueSimple(TypedDict, total=False):
     """Health issue variants that carry no extra payload."""
 
-    kind: Required[Literal["Encrypted", "EmptyContent", "DecodeFailed"]]
+    kind: Required[Literal["EmptyContent", "DecodeFailed"]]
 
 
 class HealthIssueApproximatePagination(TypedDict, total=False):
@@ -243,10 +252,13 @@ HealthIssue = Union[
 # ---------------------------------------------------------------------------
 #
 # Bounding boxes inside the JSON tree use the short-form ``{x, y, w, h}``
-# encoding (normalized 0–1 page coordinates). This is deliberately distinct
-# from :class:`BoundingBox` (used by :meth:`Document.links`,
-# :meth:`Document.tables`, …) which carries ``{x, y, width, height}`` in
-# points.
+# encoding of the same normalized 0–1 page coordinates as
+# :class:`BoundingBox` (used by :meth:`Document.links`,
+# :meth:`Document.tables`, …), which spells out ``{x, y, width, height}``.
+#
+# Page numbers inside the JSON tree start at 0 — in ``elements``, ``pages``,
+# ``warnings`` and element ids — whereas :attr:`Page.number` and every other
+# method count from 1.
 #
 # ``confidence`` and ``source`` are stripped when they equal their defaults
 # (``1.0`` and ``"format-derived"``) to keep the JSON compact — both keys are
@@ -273,7 +285,10 @@ class JsonSource(TypedDict, total=False):
 
 
 class JsonPageInfo(TypedDict, total=False):
-    """Per-page geometry entry inside the JSON tree's ``pages`` array."""
+    """Per-page geometry entry inside the JSON tree's ``pages`` array.
+
+    ``page`` starts at 0.
+    """
 
     page: Required[int]
     width_pt: Required[float]
@@ -282,7 +297,10 @@ class JsonPageInfo(TypedDict, total=False):
 
 
 class JsonWarning(TypedDict, total=False):
-    """Decoder or structuring warning embedded in the JSON tree."""
+    """Decoder or structuring warning embedded in the JSON tree.
+
+    ``page`` starts at 0.
+    """
 
     kind: Required[str]
     message: Required[str]
@@ -580,9 +598,43 @@ class DocumentJson(TypedDict, total=False):
     warnings: List[JsonWarning]
 
 
+# ---------------------------------------------------------------------------
+# Compression
+# ---------------------------------------------------------------------------
+
+
+class CompressedImageCounts(TypedDict, total=False):
+    """What became of the images of a compressed PDF."""
+
+    layered: Required[int]
+    """Scanned pages split into ink, colours and paper."""
+    reduced: Required[int]
+    """Photographs stored with less detail."""
+    recoded: Required[int]
+    """Images coded more tightly, with the same pixels."""
+    kept: Required[int]
+    """Images left as they were."""
+
+
+class CompressionReport(TypedDict, total=False):
+    """What :func:`compress_pdf` did."""
+
+    original_size: Required[int]
+    compressed_size: Required[int]
+    pages: Required[int]
+    images: Required[CompressedImageCounts]
+    target_met: Required[Optional[bool]]
+    """Whether ``target_size`` was reached, ``None`` when there was none."""
+    unchanged: Required[Optional[Literal["signed", "already_compact"]]]
+    """Why the document was returned as it came, ``None`` when it was not."""
+
+
 __all__ = [
     "BoundingBox",
     "Chunk",
+    "CompressedImageCounts",
+    "CompressionLevel",
+    "CompressionReport",
     "Document",
     "DocumentJson",
     "ExtractedImage",
@@ -629,4 +681,5 @@ __all__ = [
     "Table",
     "TableCell",
     "__version__",
+    "compress_pdf",
 ]

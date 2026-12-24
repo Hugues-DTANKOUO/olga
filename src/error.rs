@@ -35,8 +35,8 @@ pub enum IdpError {
     #[error("Unsupported format: {0}")]
     UnsupportedFormat(String),
 
-    /// The document is encrypted and text extraction is not allowed.
-    #[error("Document is encrypted and text extraction is restricted")]
+    /// The document cannot be read without its password.
+    #[error("Document is encrypted and needs a password")]
     EncryptedDocument,
 
     /// A required part is missing from the document (e.g., document.xml in DOCX).

@@ -5,10 +5,18 @@ fn tagged_context_extracts_heading_and_paragraph_hints() {
     let mut root = StructElem::new(StructType::Document);
 
     let mut heading = StructElem::new(StructType::H1);
-    heading.add_child(StructChild::MarkedContentRef { mcid: 10, page: 0 });
+    heading.add_child(StructChild::MarkedContentRef {
+        mcid: 10,
+        page: 0,
+        scope: pdf_oxide::structure::McidScope::Page(0),
+    });
 
     let mut paragraph = StructElem::new(StructType::P);
-    paragraph.add_child(StructChild::MarkedContentRef { mcid: 11, page: 0 });
+    paragraph.add_child(StructChild::MarkedContentRef {
+        mcid: 11,
+        page: 0,
+        scope: pdf_oxide::structure::McidScope::Page(0),
+    });
 
     root.add_child(StructChild::StructElem(Box::new(heading)));
     root.add_child(StructChild::StructElem(Box::new(paragraph)));
@@ -40,17 +48,33 @@ fn tagged_context_extracts_table_coordinates() {
 
     let mut row1 = StructElem::new(StructType::TR);
     let mut th1 = StructElem::new(StructType::TH);
-    th1.add_child(StructChild::MarkedContentRef { mcid: 1, page: 0 });
+    th1.add_child(StructChild::MarkedContentRef {
+        mcid: 1,
+        page: 0,
+        scope: pdf_oxide::structure::McidScope::Page(0),
+    });
     let mut th2 = StructElem::new(StructType::TH);
-    th2.add_child(StructChild::MarkedContentRef { mcid: 2, page: 0 });
+    th2.add_child(StructChild::MarkedContentRef {
+        mcid: 2,
+        page: 0,
+        scope: pdf_oxide::structure::McidScope::Page(0),
+    });
     row1.add_child(StructChild::StructElem(Box::new(th1)));
     row1.add_child(StructChild::StructElem(Box::new(th2)));
 
     let mut row2 = StructElem::new(StructType::TR);
     let mut td1 = StructElem::new(StructType::TD);
-    td1.add_child(StructChild::MarkedContentRef { mcid: 3, page: 0 });
+    td1.add_child(StructChild::MarkedContentRef {
+        mcid: 3,
+        page: 0,
+        scope: pdf_oxide::structure::McidScope::Page(0),
+    });
     let mut td2 = StructElem::new(StructType::TD);
-    td2.add_child(StructChild::MarkedContentRef { mcid: 4, page: 0 });
+    td2.add_child(StructChild::MarkedContentRef {
+        mcid: 4,
+        page: 0,
+        scope: pdf_oxide::structure::McidScope::Page(0),
+    });
     row2.add_child(StructChild::StructElem(Box::new(td1)));
     row2.add_child(StructChild::StructElem(Box::new(td2)));
 
@@ -110,7 +134,11 @@ fn tagged_context_extracts_language_and_sidebar_hint() {
     let mut note = StructElem::new(StructType::Note);
     note.attributes
         .insert("Lang".to_string(), Object::String(b"fr-CA".to_vec()));
-    note.add_child(StructChild::MarkedContentRef { mcid: 33, page: 0 });
+    note.add_child(StructChild::MarkedContentRef {
+        mcid: 33,
+        page: 0,
+        scope: pdf_oxide::structure::McidScope::Page(0),
+    });
 
     let mut tree = StructTreeRoot::new();
     tree.add_root_element(note);
@@ -137,7 +165,11 @@ fn tagged_context_extracts_list_item_hint_with_observed_numbering() {
     );
     let mut item = StructElem::new(StructType::LI);
     let mut paragraph = StructElem::new(StructType::P);
-    paragraph.add_child(StructChild::MarkedContentRef { mcid: 34, page: 0 });
+    paragraph.add_child(StructChild::MarkedContentRef {
+        mcid: 34,
+        page: 0,
+        scope: pdf_oxide::structure::McidScope::Page(0),
+    });
     item.add_child(StructChild::StructElem(Box::new(paragraph)));
     list.add_child(StructChild::StructElem(Box::new(item)));
 
@@ -170,7 +202,11 @@ fn tagged_context_extracts_list_item_hint_with_observed_numbering() {
 fn tagged_context_extracts_document_title_from_source_role() {
     let mut heading = StructElem::new(StructType::H1);
     heading.source_role = Some("Title".to_string());
-    heading.add_child(StructChild::MarkedContentRef { mcid: 35, page: 0 });
+    heading.add_child(StructChild::MarkedContentRef {
+        mcid: 35,
+        page: 0,
+        scope: pdf_oxide::structure::McidScope::Page(0),
+    });
 
     let mut tree = StructTreeRoot::new();
     tree.add_root_element(heading);
@@ -200,7 +236,11 @@ fn tagged_context_extracts_link_hint_from_link_attributes() {
         "URI".to_string(),
         Object::String(b"https://example.com".to_vec()),
     );
-    link.add_child(StructChild::MarkedContentRef { mcid: 36, page: 0 });
+    link.add_child(StructChild::MarkedContentRef {
+        mcid: 36,
+        page: 0,
+        scope: pdf_oxide::structure::McidScope::Page(0),
+    });
 
     let mut tree = StructTreeRoot::new();
     tree.add_root_element(link);
@@ -211,6 +251,6 @@ fn tagged_context_extracts_link_hint_from_link_attributes() {
 
     assert!(metadata.hints.iter().any(|hint| matches!(
         &hint.kind,
-        HintKind::Link { url } if url == "https://example.com"
+        HintKind::Link { url, .. } if url == "https://example.com"
     )));
 }

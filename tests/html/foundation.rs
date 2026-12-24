@@ -40,7 +40,7 @@ fn decode_metadata_only() {
     assert_eq!(meta.format, DocumentFormat::Html);
     assert_eq!(meta.title, Some("Metadata Test".to_string()));
     assert_eq!(meta.page_count, 1);
-    assert!(meta.is_processable());
+    assert!(!meta.encrypted);
 }
 
 #[test]

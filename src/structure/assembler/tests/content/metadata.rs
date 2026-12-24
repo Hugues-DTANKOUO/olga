@@ -10,6 +10,7 @@ fn link_url_propagated_to_paragraph_metadata() {
         .with_hint(SemanticHint::from_format(HintKind::Paragraph))
         .with_hint(SemanticHint::from_format(HintKind::Link {
             url: "https://example.com".to_string(),
+            text: None,
         }));
     let flush = page_flush(0, vec![prim]);
     asm.process_page(&flush);
@@ -71,6 +72,7 @@ fn link_on_footnote_propagated() {
         }))
         .with_hint(SemanticHint::from_format(HintKind::Link {
             url: "https://docs.example.com".to_string(),
+            text: None,
         }));
     let flush = page_flush(0, vec![prim]);
     asm.process_page(&flush);

@@ -63,7 +63,8 @@ fn decode_native_table_headers_override_sheet_heuristic() {
                 .any(|hint| matches!(hint.kind, HintKind::TableCell { .. }))
         })
         .collect();
-    assert_eq!(table_cells.len(), 2);
+    // Two in the declared table, and "Notes | Version": a row of its own above it.
+    assert_eq!(table_cells.len(), 4);
 
     let notes = result
         .primitives
@@ -73,7 +74,11 @@ fn decode_native_table_headers_override_sheet_heuristic() {
             _ => false,
         })
         .unwrap();
-    assert!(notes.hints.is_empty());
+    assert!(matches!(
+        notes.hints[0].kind,
+        HintKind::TableCell { row: 0, col: 0, .. }
+    ));
+    assert_ne!(notes.table_id(), header_cells[0].table_id());
 
     let name = result
         .primitives
@@ -279,7 +284,7 @@ fn decode_sheet_hyperlink_emits_link_hint_on_raw_path() {
         .expect("Portal cell surfaces as a text primitive");
     assert!(portal.hints.iter().any(|hint| matches!(
         &hint.kind,
-        HintKind::Link { url } if url == "https://example.com/portal"
+        HintKind::Link { url, .. } if url == "https://example.com/portal"
     )));
 }
 
@@ -351,9 +356,9 @@ fn decode_formula_without_cached_value_warns_on_raw_path() {
     assert!(matches!(&total.kind, PrimitiveKind::Text { .. }));
     assert!(result.warnings.iter().any(|warning| {
         warning.kind == olga::error::WarningKind::PartialExtraction
-            && warning.message.contains(
-                "Formula cell in sheet 'Formulas' had no cached value on the raw XLSX path",
-            )
+            && warning
+                .message
+                .contains("Sheet 'Formulas': Formula cell had no cached value")
     }));
 }
 

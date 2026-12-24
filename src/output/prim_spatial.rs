@@ -27,77 +27,58 @@ mod tables;
 #[path = "prim_spatial/tests.rs"]
 mod tests;
 
-use crate::model::{DocumentMetadata, Primitive};
+use std::collections::BTreeMap;
+
+use crate::model::Primitive;
 
 use self::blocks::extract_blocks;
 use self::render::{ensure_blank_line, render_blocks};
 
 /// Render primitives as plain text (sequential, hint-aware).
-pub fn render_text(primitives: &[Primitive], metadata: &DocumentMetadata) -> String {
-    render_impl(primitives, metadata, false)
+pub fn render_text(primitives: &[Primitive]) -> String {
+    join_pages(&render_pages(primitives, false), false)
 }
 
 /// Render primitives as Markdown (sequential, hint-enriched).
-pub fn render_markdown(primitives: &[Primitive], metadata: &DocumentMetadata) -> String {
-    render_impl(primitives, metadata, true)
+pub fn render_markdown(primitives: &[Primitive]) -> String {
+    join_pages(&render_pages(primitives, true), true)
 }
 
-fn render_impl(primitives: &[Primitive], metadata: &DocumentMetadata, markdown: bool) -> String {
-    // `metadata.page_count` is a best-effort estimate. For DOCX in
-    // particular it can come from `docProps/app.xml` (`<Pages>`) which is
-    // written by the authoring app and frequently under-reports: a file
-    // saved by Word on macOS or synthesized programmatically can report
-    // `<Pages>1</Pages>` even when the body contains explicit
-    // `w:br w:type="page"` breaks that define additional pages. If we
-    // iterated only `0..metadata.page_count`, every primitive whose
-    // `page` field sits past that ceiling would be silently dropped —
-    // and that is exactly what the 2026-04-19 vendor evaluation flagged
-    // on memo.docx: the renderer stopped at section 3 even though the
-    // decoder had correctly emitted all 6 sections. The rule here is
-    // absolute: the renderer must cover every primitive the decoder
-    // produced, independent of what the pagination resolver decided.
-    //
-    // We therefore render the union of (0..metadata.page_count) and the
-    // set of page indices actually present on primitives. Pages in that
-    // range with zero primitives fall through the `is_empty` guard below
-    // without producing any output — i.e. no spurious blank pages.
-    let max_prim_page = primitives.iter().map(|p| p.page).max();
-    let page_upper_exclusive = match (metadata.page_count, max_prim_page) {
-        (0, None) => 0,
-        (n, None) => n,
-        (n, Some(m)) => n.max(m + 1),
-    };
+/// Render every page that holds text, keyed by its zero-based index.
+///
+/// The pages come from the primitives, never from `metadata.page_count`: that
+/// count is copied from what the authoring application wrote, which can miss
+/// pages or claim billions.
+pub(crate) fn render_pages(primitives: &[Primitive], markdown: bool) -> BTreeMap<u32, String> {
+    let mut pages: BTreeMap<u32, Vec<&Primitive>> = BTreeMap::new();
+    for primitive in primitives {
+        pages.entry(primitive.page).or_default().push(primitive);
+    }
+    pages
+        .into_iter()
+        .filter_map(|(page, mut page_primitives)| {
+            page_primitives.sort_by_key(|p| p.source_order);
+            let mut out = String::new();
+            render_blocks(&extract_blocks(&page_primitives), &mut out, markdown);
+            out.truncate(out.trim_end().len());
+            (!out.is_empty()).then_some((page, out))
+        })
+        .collect()
+}
+
+fn join_pages(pages: &BTreeMap<u32, String>, markdown: bool) -> String {
     let mut out = String::new();
-
-    for page_idx in 0..page_upper_exclusive {
-        let mut page_prims: Vec<&Primitive> =
-            primitives.iter().filter(|p| p.page == page_idx).collect();
-        page_prims.sort_by_key(|p| p.source_order);
-
-        if page_prims.is_empty() {
-            continue;
-        }
-
-        if page_idx > 0 {
+    for (&page, content) in pages {
+        if page > 0 {
             ensure_blank_line(&mut out);
             if markdown {
-                out.push_str("---\n");
+                out.push_str("---\n\n");
             } else {
-                out.push_str(&format!("--- page {} ---\n", page_idx + 1));
+                out.push_str(&format!("--- page {} ---\n\n", page + 1));
             }
-            out.push('\n');
         }
-
-        let blocks = extract_blocks(&page_prims);
-        render_blocks(&blocks, &mut out, markdown);
+        out.push_str(content);
+        out.push('\n');
     }
-
-    let trimmed = out.trim_end();
-    if trimmed.is_empty() {
-        String::new()
-    } else {
-        let mut s = trimmed.to_string();
-        s.push('\n');
-        s
-    }
+    out
 }

@@ -5,36 +5,59 @@ use crate::model::{HintKind, SemanticHint};
 
 use super::super::state::{DocxWarningContext, HeadingLevelOrigin, ScopedIssueKind};
 use super::super::warnings::{push_unique_warning, record_scoped_issue_summary};
-use super::super::{NumberingLevel, ParagraphContext, ResolvedStyle};
+use super::super::{ParagraphContext, ResolvedStyle};
 
-pub(super) fn detect_heading_level(style: &ResolvedStyle) -> Option<(u8, HeadingLevelOrigin)> {
-    if let Some(level) = style.outline_level {
-        return Some((level + 1, HeadingLevelOrigin::OutlineLevel));
+/// Outline levels 0 to 8 are headings 1 to 9. A higher one is explicitly body
+/// text, whatever the style is called.
+fn detect_heading_level(
+    para: &ParagraphContext,
+    style: Option<&ResolvedStyle>,
+) -> Option<(u8, HeadingLevelOrigin)> {
+    if let Some(level) = para
+        .outline_level
+        .or(style.and_then(|style| style.outline_level))
+    {
+        return (level <= 8).then(|| (level + 1, HeadingLevelOrigin::OutlineLevel));
     }
 
-    let name_lower = style.name.to_ascii_lowercase();
-    if name_lower.starts_with("heading") || name_lower.starts_with("titre") {
-        name_lower
-            .chars()
-            .filter(|c| c.is_ascii_digit())
-            .collect::<String>()
-            .parse::<u8>()
-            .ok()
-            .map(|level| (level, HeadingLevelOrigin::StyleNameHeuristic))
-    } else {
-        None
+    let name = style?.name.to_ascii_lowercase();
+    if !name.starts_with("heading") && !name.starts_with("titre") {
+        return None;
     }
+    name.chars()
+        .filter(char::is_ascii_digit)
+        .collect::<String>()
+        .parse::<u8>()
+        .ok()
+        .filter(|level| (1..=9).contains(level))
+        .map(|level| (level, HeadingLevelOrigin::StyleNameHeuristic))
 }
 
-pub(super) fn resolve_docx_paragraph_container_hints(
+/// The list a paragraph belongs to, from its own properties or its style.
+pub(in super::super) fn list_reference<'a>(
+    para: &'a ParagraphContext,
+    style: Option<&'a ResolvedStyle>,
+) -> Option<(&'a str, u8)> {
+    let num_id = para
+        .num_id
+        .as_deref()
+        .or_else(|| style?.num_id.as_deref())
+        .filter(|id| *id != "0")?;
+    let level = para
+        .num_level
+        .or_else(|| style?.num_level)
+        .unwrap_or_default();
+    Some((num_id, level))
+}
+
+pub(super) fn resolve_docx_paragraph_role(
     para: &ParagraphContext,
     styles: &HashMap<String, ResolvedStyle>,
-    numbering: &HashMap<(String, u8), NumberingLevel>,
     warning_scope_key: &str,
     warning_scope: &str,
     warning_ctx: &mut DocxWarningContext<'_>,
     warn_on_degradations: bool,
-) -> Vec<SemanticHint> {
+) -> SemanticHint {
     let style = para.style_id.as_ref().and_then(|id| styles.get(id));
     if warn_on_degradations
         && let Some(style_id) = &para.style_id
@@ -62,7 +85,7 @@ pub(super) fn resolve_docx_paragraph_container_hints(
         );
     }
 
-    let heading_detection = style.and_then(detect_heading_level);
+    let heading_detection = detect_heading_level(para, style);
     if warn_on_degradations
         && let (Some(style), Some((level, HeadingLevelOrigin::StyleNameHeuristic))) =
             (style, heading_detection)
@@ -92,27 +115,16 @@ pub(super) fn resolve_docx_paragraph_container_hints(
         );
     }
 
-    let list_info = para.num_id.as_ref().and_then(|num_id| {
-        let level = para.num_level.unwrap_or(0);
-        numbering.get(&(num_id.clone(), level))
-    });
-
-    let mut hints = Vec::new();
-    if let Some((level, _)) = heading_detection {
-        hints.push(SemanticHint::from_format(HintKind::Heading { level }));
-    }
-
-    if let Some(list) = list_info {
-        hints.push(SemanticHint::from_format(HintKind::ListItem {
-            depth: para.num_level.unwrap_or(0),
-            ordered: list.is_ordered,
-            list_group: None,
-        }));
-    }
-
-    if hints.is_empty() {
-        hints.push(SemanticHint::from_format(HintKind::Paragraph));
-    }
-
-    hints
+    // A numbered heading is a heading: its number is part of the outline.
+    let role = match (heading_detection, para.list_position) {
+        (Some((level, _)), _) => HintKind::Heading { level },
+        (None, Some(position)) => HintKind::ListItem {
+            depth: position.depth,
+            ordered: position.is_ordered,
+            list_group: Some(position.group),
+            number: position.number,
+        },
+        (None, None) => HintKind::Paragraph,
+    };
+    SemanticHint::from_format(role)
 }

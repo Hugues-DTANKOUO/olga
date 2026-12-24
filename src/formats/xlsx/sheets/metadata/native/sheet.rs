@@ -1,17 +1,17 @@
 use std::collections::HashMap;
-use std::io::Cursor;
 
 use quick_xml::events::Event;
 use quick_xml::reader::Reader as XmlReader;
 
 use crate::error::{Warning, WarningKind};
+use crate::formats::package::Package;
 use crate::formats::xml_utils::{attr_value, local_name};
 
 use crate::formats::xlsx::sheets::PendingSheetHyperlink;
 use crate::formats::xlsx::types::{SheetHyperlink, SheetNativeMetadata};
 
 use super::super::cells::{parse_cell_range, parse_cell_rect_ref};
-use super::super::comments::enrich_sheet_comments;
+use super::super::comments::sheet_comments;
 use super::super::relationships::{
     parse_relationship_targets, read_zip_entry_optional, read_zip_entry_raw,
     relationships_path_for_part, resolve_relationship_target,
@@ -19,92 +19,91 @@ use super::super::relationships::{
 use super::table::parse_table_xml;
 
 pub(in super::super::super) fn parse_sheet_native_metadata(
-    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    archive: &mut Package<'_>,
+    workbook_path: &str,
     sheet_name: &str,
     sheet_path: &str,
-    xml: &[u8],
+    xml: &str,
     page: u32,
     warnings: &mut Vec<Warning>,
 ) -> SheetNativeMetadata {
     let mut metadata = SheetNativeMetadata::default();
     let mut table_relationship_ids = Vec::new();
     let mut pending_hyperlinks = Vec::new();
-    let mut reader = XmlReader::from_reader(xml);
+    let mut reader = XmlReader::from_str(xml);
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Empty(ref e)) | Ok(Event::Start(ref e)) => {
-                match local_name(e.name().as_ref()).as_slice() {
-                    b"mergeCell" => {
-                        for attr in e.attributes().flatten() {
-                            if local_name(attr.key.as_ref()) == b"ref" {
-                                let value = attr_value(&attr);
-                                if let Some(range) = parse_cell_range(&value) {
-                                    metadata.merged.push(range);
-                                }
+            Ok(Event::Empty(ref e)) | Ok(Event::Start(ref e)) => match local_name(e.name()) {
+                "mergeCell" => {
+                    for attr in e.attributes().flatten() {
+                        if local_name(attr.key) == "ref" {
+                            let value = attr_value(&attr);
+                            if let Some(range) = parse_cell_range(&value) {
+                                metadata.merged.push(range);
                             }
                         }
                     }
-                    b"tablePart" => {
-                        for attr in e.attributes().flatten() {
-                            if local_name(attr.key.as_ref()) == b"id" {
-                                table_relationship_ids.push(attr_value(&attr));
-                            }
-                        }
-                    }
-                    b"hyperlink" => {
-                        let mut reference = None;
-                        let mut relationship_id = None;
-                        let mut location = None;
-                        for attr in e.attributes().flatten() {
-                            match local_name(attr.key.as_ref()).as_slice() {
-                                b"ref" => reference = Some(attr_value(&attr)),
-                                b"id" => relationship_id = Some(attr_value(&attr)),
-                                b"location" => location = Some(attr_value(&attr)),
-                                _ => {}
-                            }
-                        }
-
-                        let Some(reference) = reference else {
-                            warnings.push(Warning {
-                                kind: WarningKind::MalformedContent,
-                                message: format!(
-                                    "Hyperlink metadata is missing a ref attribute in sheet '{}'",
-                                    sheet_name
-                                ),
-                                page: Some(page),
-                            });
-                            continue;
-                        };
-
-                        let Some((start_row, start_col, end_row, end_col)) =
-                            parse_cell_rect_ref(&reference)
-                        else {
-                            warnings.push(Warning {
-                                kind: WarningKind::MalformedContent,
-                                message: format!(
-                                    "Hyperlink ref '{}' in sheet '{}' is malformed",
-                                    reference, sheet_name
-                                ),
-                                page: Some(page),
-                            });
-                            continue;
-                        };
-
-                        pending_hyperlinks.push(PendingSheetHyperlink {
-                            start_row,
-                            start_col,
-                            end_row,
-                            end_col,
-                            relationship_id,
-                            location,
-                        });
-                    }
-                    _ => {}
                 }
-            }
+                "tablePart" => {
+                    for attr in e.attributes().flatten() {
+                        if local_name(attr.key) == "id" {
+                            table_relationship_ids.push(attr_value(&attr));
+                        }
+                    }
+                }
+                "hyperlink" => {
+                    let mut reference = None;
+                    let mut relationship_id = None;
+                    let mut location = None;
+                    for attr in e.attributes().flatten() {
+                        match local_name(attr.key) {
+                            "ref" => reference = Some(attr_value(&attr)),
+                            "id" => relationship_id = Some(attr_value(&attr)),
+                            "location" => location = Some(attr_value(&attr)),
+                            _ => {}
+                        }
+                    }
+
+                    let Some(reference) = reference else {
+                        warnings.push(Warning {
+                            kind: WarningKind::MalformedContent,
+                            message: format!(
+                                "Hyperlink metadata is missing a ref attribute in sheet '{}'",
+                                sheet_name
+                            ),
+                            page: Some(page),
+                        });
+                        continue;
+                    };
+
+                    let Some((start_row, start_col, end_row, end_col)) =
+                        parse_cell_rect_ref(&reference)
+                    else {
+                        warnings.push(Warning {
+                            kind: WarningKind::MalformedContent,
+                            message: format!(
+                                "Hyperlink ref '{}' in sheet '{}' is malformed",
+                                reference, sheet_name
+                            ),
+                            page: Some(page),
+                        });
+                        continue;
+                    };
+
+                    pending_hyperlinks.push(PendingSheetHyperlink {
+                        start_row,
+                        start_col,
+                        end_row,
+                        end_col,
+                        relationship_id,
+                        location,
+                    });
+                }
+                _ => {}
+            },
             Ok(Event::Eof) => break,
             Err(e) => {
                 warnings.push(Warning {
@@ -142,12 +141,12 @@ pub(in super::super::super) fn parse_sheet_native_metadata(
     let rels_xml = read_zip_entry_optional(archive, &rels_path, Some(page), warnings);
 
     if let Some(rels_xml) = rels_xml.as_deref() {
-        enrich_sheet_comments(
+        metadata.comments = sheet_comments(
             archive,
+            workbook_path,
             sheet_name,
             sheet_path,
             rels_xml,
-            &mut metadata,
             page,
             warnings,
         );
@@ -157,10 +156,8 @@ pub(in super::super::super) fn parse_sheet_native_metadata(
         return metadata;
     }
 
-    let rels_xml = match rels_xml {
-        Some(xml) => xml,
-        None => return metadata,
-    };
+    // A link to a place in the workbook needs no relationship.
+    let rels_xml = rels_xml.unwrap_or_default();
 
     let rel_targets = match parse_relationship_targets(&rels_xml, Some("table")) {
         Ok(targets) => targets,

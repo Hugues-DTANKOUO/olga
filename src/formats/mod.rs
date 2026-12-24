@@ -13,6 +13,8 @@
 pub mod docx;
 #[cfg(feature = "html")]
 pub mod html;
+#[cfg(any(feature = "docx", feature = "xlsx"))]
+pub(crate) mod package;
 #[cfg(feature = "pdf")]
 pub mod pdf;
 #[cfg(feature = "xlsx")]

@@ -6,7 +6,7 @@ use crate::error::{Warning, WarningKind};
 use crate::model::{TextDirection, ValueOrigin};
 
 pub(super) fn extract_declared_document_language(
-    doc: &mut PdfDocument,
+    doc: &PdfDocument,
     warnings: &mut Vec<Warning>,
 ) -> Option<String> {
     let catalog_lang = extract_catalog_language(doc, warnings);
@@ -56,7 +56,7 @@ pub(super) fn harmonize_text_direction_with_language(
     }
 }
 
-fn extract_catalog_language(doc: &mut PdfDocument, warnings: &mut Vec<Warning>) -> Option<String> {
+fn extract_catalog_language(doc: &PdfDocument, warnings: &mut Vec<Warning>) -> Option<String> {
     let catalog = match doc.catalog() {
         Ok(catalog) => catalog,
         Err(err) => {

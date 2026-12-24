@@ -8,6 +8,48 @@ Starting with v0.2.0, each release will be documented with granular
 `Added` / `Changed` / `Fixed` / `Removed` / `Security` sections. v0.1.0
 is the single foundational cut that establishes the baseline.
 
+## [0.2.0] — 2026-12-23
+
+> PDF compression, and a thorough round of corrections in every decoder.
+
+### Added
+
+- **PDF compression**, as `olga::compress::compress_pdf`, `olga compress` and `olgadoc.compress_pdf`. Scanned pages are split into ink, colours and paper, so text keeps its scanned shapes at up to 300 dpi in a fraction of the room; photographs get the resolution their size on the page calls for; everything else is coded more tightly. Each layered page is compared with its scan before it is accepted, and the result is read back before it is returned. Three levels (`lossless`, `balanced`, `small`) and an optional target size, for which only as many pages as needed lose detail. A page scanned at 300 dpi takes 30 to 40 ms on one thread of an Apple M4 Pro. It runs on the calling thread unless `threads` asks for more. Signed documents are returned untouched, encrypted ones are refused. It sits behind the `compress` feature, on by default.
+- `HintKind::Link` carries the words the link covers, in `text`, and a paragraph can hold several links.
+- Tables carry an identity and header cells their row, so that tables which follow each other or nest stay apart.
+- SmartArt, charts and embedded documents in DOCX, and PDFs cut short, are reported in the warnings.
+- The command line says how many pages hold no text and may need OCR.
+
+### Changed
+
+- **Breaking.** `HintKind::Link` has a new `text` field, `HintKind::TableHeader` a new `row`, and `HintKind::InTable` names the table a cell belongs to.
+- **Breaking.** Image bytes are `Arc<[u8]>` instead of `Vec<u8>`: they are shared between the image list, the structure and the rendering instead of being copied for each.
+- **Breaking.** `render_from_bytes` returns a `Result` with every page, blank ones included.
+- The JSON tree keeps page numbers, headers and footers, after the body, as `page_header` and `page_footer`.
+- A line of text just above a spreadsheet table is a one-row table of its own, no longer the first row of that table.
+- `--output`, `--format`, `--verbose` and `NO_COLOR` apply to every command, and the format is read from the content rather than from the file name.
+- Every dependency is up to date. The minimum supported Rust version is 1.92.
+
+### Removed
+
+- **Breaking.** `DocumentMetadata::is_processable` and `HealthIssue::Encrypted`: a locked document cannot be opened at all, and says so.
+- The second spreadsheet reader (`calamine`), and the second parse it needed.
+
+### Fixed
+
+- **PDF:** rotated pages, crop boxes, user units, tall pages, superscripts, Hebrew, form fields, notes and links with unusual rectangles are read where a viewer shows them.
+- **Tagged PDF:** the first and last text of each section was missing from the JSON tree; a section holding one paragraph lost it.
+- **DOCX:** text around text boxes, tabs, symbols, equations and moved text are kept; lists carry the numbers Word shows, also when a style numbers them; header rows, merged cells and skipped columns stay in place; VML pictures are found.
+- **XLSX:** numbers, currencies, fractions, durations and dates are shown as Excel shows them; an unreadable cell costs only itself.
+- **HTML:** loose text, nested lists, nested tables and links stay in document order; legacy encodings are decoded as browsers do.
+- **Search** finds accented and non-Latin words in any case. It could panic on them.
+
+### Security
+
+- Deeply nested PDF, DOCX and HTML files no longer overflow the stack, which ended the whole process.
+- Deep structure trees, wide spans, sparse tables, long number formats and repeated images no longer cost memory or time out of proportion with the file.
+- A panic inside the PDF library becomes a decode error.
+
 ## [0.1.3] — 2026-05-26
 
 > Fix : preserve merge span on header cells (`HintKind::TableHeader` now carries `rowspan` + `colspan`).
@@ -87,7 +129,9 @@ an MkDocs site, and a full CI/CD pipeline publishing to crates.io and
 PyPI. The public API is stable enough for evaluation and prototyping;
 expect minor breaking changes on the path to 1.0.
 
-[Unreleased]: https://github.com/Hugues-DTANKOUO/olga/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/Hugues-DTANKOUO/olga/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/Hugues-DTANKOUO/olga/compare/v0.1.3...v0.2.0
+[0.1.3]: https://github.com/Hugues-DTANKOUO/olga/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/Hugues-DTANKOUO/olga/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/Hugues-DTANKOUO/olga/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/Hugues-DTANKOUO/olga/releases/tag/v0.1.0

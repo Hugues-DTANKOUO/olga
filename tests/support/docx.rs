@@ -102,3 +102,14 @@ pub fn build_docx_with_parts_and_rels(
     let cursor = zip.finish().unwrap();
     cursor.into_inner()
 }
+
+/// A package made of these parts and nothing else.
+pub fn build_package(parts: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for (path, data) in parts {
+        zip.start_file(*path, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(data).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}

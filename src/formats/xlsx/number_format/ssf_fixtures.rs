@@ -66,11 +66,8 @@
 //! the General magnitude grid, decimal precision, comma grouping,
 //! percent, scientific notation, sign-bearing sections, multi-section
 //! dispatch, quoted-literal handling, and time-of-day from fractional
-//! days. Engineering notation (`##0.0E+0` multi-digit mantissa) is
-//! intentionally out of scope — POI and SSF agree on it, but our
-//! `CellNumberFormatter` lands the multi-digit-mantissa case in a
-//! follow-up task; including those fixtures today would just trip the
-//! "not yet supported" diagnostic.
+//! days. Engineering notation (`##0.0E+0`) is covered in
+//! `number_formatter`.
 
 use super::contract::FormatOptions;
 use super::date_formatter::{format_date_body, format_elapsed_body};

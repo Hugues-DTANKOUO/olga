@@ -31,7 +31,7 @@ fn main() {
     let sub = args.get(3).map(|s| s.as_str()).unwrap_or("");
 
     let bytes = std::fs::read(path).expect("read pdf");
-    let mut doc = PdfDocument::from_bytes(bytes).expect("parse pdf");
+    let doc = PdfDocument::from_bytes(bytes).expect("parse pdf");
     let chars = doc.extract_chars(page_1based - 1).expect("extract_chars");
 
     // Cluster into roughly-same-baseline lines purely for visual output.

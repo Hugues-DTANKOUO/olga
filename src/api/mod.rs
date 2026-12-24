@@ -47,8 +47,8 @@ mod search;
 mod tables;
 
 pub use chunks::Chunk;
-pub use document::Document;
-pub use format::{Format, detect_format};
+pub use document::{Document, decoder_for};
+pub use format::{Format, detect_file_format, detect_format};
 pub use links::Link;
 pub use outline::OutlineEntry;
 pub use page::Page;

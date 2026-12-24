@@ -4,6 +4,8 @@
 
 use crate::model::{Color, Primitive, TextDirection};
 
+use super::numbering::ListPosition;
+
 // ---------------------------------------------------------------------------
 // Relationships
 // ---------------------------------------------------------------------------
@@ -21,6 +23,7 @@ pub(crate) struct Relationship {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum RelType {
+    MainDocument,
     Image,
     Hyperlink,
     Header,
@@ -35,7 +38,9 @@ pub(crate) enum RelType {
 
 impl RelType {
     pub fn from_uri(uri: &str) -> Self {
-        if uri.ends_with("/image") {
+        if uri.ends_with("/officeDocument") {
+            Self::MainDocument
+        } else if uri.ends_with("/image") {
             Self::Image
         } else if uri.ends_with("/hyperlink") {
             Self::Hyperlink
@@ -80,21 +85,13 @@ pub(crate) struct ResolvedStyle {
     pub is_italic: Option<bool>,
     /// Color (hex RGB without #).
     pub color: Option<String>,
-    /// If this is a heading, its outline level (0-indexed, so 0 = H1).
+    /// Outline level: 0 to 8 for headings 1 to 9, 9 for body text.
     pub outline_level: Option<u8>,
+    /// List of the paragraphs of this style; `"0"` takes them out of any list.
+    pub num_id: Option<String>,
+    pub num_level: Option<u8>,
     /// Parent style ID for inheritance.
     pub based_on: Option<String>,
-}
-
-// ---------------------------------------------------------------------------
-// Numbering
-// ---------------------------------------------------------------------------
-
-/// Resolved numbering definition.
-#[derive(Debug, Clone)]
-pub(crate) struct NumberingLevel {
-    /// Whether this is an ordered list.
-    pub is_ordered: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -130,9 +127,15 @@ pub(crate) enum ParagraphAlignment {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ParagraphContext {
     pub style_id: Option<String>,
+    /// Overrides the outline level of the style.
+    pub outline_level: Option<u8>,
+    /// Overrides the list of the style; `"0"` means no list.
     pub num_id: Option<String>,
     pub num_level: Option<u8>,
-    pub indent_level: u8,
+    /// Resolved when the paragraph is complete.
+    pub list_position: Option<ListPosition>,
+    /// Whether an earlier part of the paragraph is on the previous page.
+    pub is_continued: bool,
     pub alignment: ParagraphAlignment,
     pub is_bidi: bool,
     pub story_id: Option<String>,
@@ -143,25 +146,9 @@ pub(crate) struct ParagraphContext {
     pub pending_media: Vec<Primitive>,
 }
 
-/// Context for table parsing.
-#[derive(Debug, Clone)]
-pub(crate) struct TableContext {
-    pub current_row: u32,
-    pub current_col: u32,
-    /// Horizontal span of the current cell from `<w:gridSpan>`.
-    pub current_cell_colspan: u32,
-    /// Whether the current row is explicitly marked as a repeating table header row.
-    pub current_row_is_header: bool,
-}
-
-impl TableContext {
-    pub fn new() -> Self {
-        Self {
-            current_row: 0,
-            current_col: 0,
-            current_cell_colspan: 1,
-            current_row_is_header: false,
-        }
+impl ParagraphContext {
+    pub fn has_text(&self) -> bool {
+        self.runs.iter().any(|run| !run.text.trim().is_empty())
     }
 }
 

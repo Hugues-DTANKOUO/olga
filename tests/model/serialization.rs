@@ -43,7 +43,7 @@ fn serialize_roundtrip_primitive_image() {
     let prim = Primitive::observed(
         PrimitiveKind::Image {
             format: ImageFormat::Png,
-            data: vec![0x89, 0x50, 0x4E, 0x47],
+            data: [0x89, 0x50, 0x4E, 0x47].into(),
             alt_text: Some("A test image".to_string()),
         },
         BoundingBox::new(0.1, 0.2, 0.5, 0.3),
@@ -55,7 +55,7 @@ fn serialize_roundtrip_primitive_image() {
     let prim2: Primitive = serde_json::from_str(&json).unwrap();
     match &prim2.kind {
         PrimitiveKind::Image { data, alt_text, .. } => {
-            assert_eq!(data, &vec![0x89, 0x50, 0x4E, 0x47]);
+            assert_eq!(data[..], [0x89, 0x50, 0x4E, 0x47]);
             assert_eq!(alt_text.as_deref(), Some("A test image"));
         }
         _ => panic!("Expected Image primitive"),
@@ -91,6 +91,7 @@ fn serialize_roundtrip_hint_kinds() {
             depth: 2,
             ordered: true,
             list_group: None,
+            number: None,
         },
         HintKind::TableCell {
             row: 1,
@@ -109,11 +110,13 @@ fn serialize_roundtrip_hint_kinds() {
             depth: 2,
         },
         HintKind::TableHeader {
+            row: 0,
             col: 0,
             rowspan: 1,
             colspan: 1,
         },
         HintKind::TableHeader {
+            row: 0,
             col: 1,
             rowspan: 1,
             colspan: 2,
@@ -128,6 +131,11 @@ fn serialize_roundtrip_hint_kinds() {
         HintKind::Sidebar,
         HintKind::Link {
             url: "https://example.com".to_string(),
+            text: None,
+        },
+        HintKind::Link {
+            url: "https://example.com".to_string(),
+            text: Some("the terms".to_string()),
         },
         HintKind::ExpandedText {
             text: "Portable Document Format".to_string(),
@@ -224,7 +232,7 @@ fn serde_roundtrip_primitive_image() {
     let prim = Primitive::observed(
         PrimitiveKind::Image {
             format: ImageFormat::Png,
-            data: vec![0x89, 0x50, 0x4E, 0x47],
+            data: [0x89, 0x50, 0x4E, 0x47].into(),
             alt_text: Some("Logo".to_string()),
         },
         BoundingBox::new(0.0, 0.0, 0.5, 0.3),
@@ -241,10 +249,17 @@ fn serde_roundtrip_primitive_image() {
             alt_text,
         } => {
             assert_eq!(*format, ImageFormat::Png);
-            assert_eq!(data, &[0x89, 0x50, 0x4E, 0x47]);
+            assert_eq!(data[..], [0x89, 0x50, 0x4E, 0x47]);
             assert_eq!(alt_text.as_deref(), Some("Logo"));
         }
         _ => panic!("Expected Image"),
+    }
+
+    // Damaged bytes are an error, never a panic.
+    assert!(json.contains("89504e47"));
+    for damaged in ["89504e4", "89504eg7", "é0"] {
+        let json = json.replace("89504e47", damaged);
+        assert!(serde_json::from_str::<Primitive>(&json).is_err());
     }
 }
 

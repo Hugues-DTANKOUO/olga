@@ -128,7 +128,7 @@ pub(super) fn group_lines_into_boxes_rtree(lines: &[TextLine], params: &LAParams
         let query_envelope =
             AABB::from_corners([x, y - gap_threshold], [x_max, y_max + gap_threshold]);
 
-        for neighbor in tree.locate_in_envelope_intersecting(&query_envelope) {
+        for neighbor in tree.locate_in_envelope_intersecting(query_envelope) {
             let j = neighbor.index;
             if i == j {
                 continue;

@@ -102,6 +102,7 @@ fn table_header_marked_in_metadata() {
             hinted(
                 text_prim(0.1, "Name", 0),
                 HintKind::TableHeader {
+                    row: 0,
                     col: 0,
                     rowspan: 1,
                     colspan: 1,
@@ -110,6 +111,7 @@ fn table_header_marked_in_metadata() {
             hinted(
                 text_prim(0.1, "Age", 1),
                 HintKind::TableHeader {
+                    row: 0,
                     col: 1,
                     rowspan: 1,
                     colspan: 1,

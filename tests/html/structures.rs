@@ -565,15 +565,13 @@ fn decode_input_placeholder_surfaces_as_paragraph() {
 }
 
 #[test]
-fn decode_hidden_and_submit_inputs_emit_nothing() {
-    // Non-textual inputs (hidden, checkbox, radio, submit) carry no visible
-    // author content of their own — dropping them avoids polluting the
-    // primitives stream with empty or machine-only metadata.
+fn decode_inputs_without_visible_text_emit_nothing() {
+    // Hidden inputs, checkboxes and radios show no text of their own: their
+    // values are machine-only metadata.
     let html = r#"<html><body>
         <form>
             <input type="hidden" name="csrf" value="secret-token">
-            <input type="checkbox" name="agree">
-            <input type="submit" value="Go">
+            <input type="checkbox" name="agree" value="yes">
         </form>
     </body></html>"#;
 

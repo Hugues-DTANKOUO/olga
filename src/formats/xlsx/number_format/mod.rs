@@ -6,26 +6,24 @@
 //! cell value plus the raw format-code string from the style profile
 //! and dispatches through the POI-aligned pipeline:
 //!
-//! 1. [`section::split_format`] tokenises the format into up to four
-//!    `CellFormatPart`-shaped sections, honouring quoted literals,
-//!    bracket prefixes (`[Red]`, `[>=100]`, `[$-409]`), and elapsed-time
-//!    markers (`[h]`, `[m]`, `[s]`).
+//! 1. [`section::split_format`] splits the format into up to four
+//!    sections, honouring quoted literals and resolving brackets
+//!    (`[Red]`, `[>=100]`, `[$€-40C]`, `[h]`).
 //! 2. [`section::select_section_index`] picks the section for the value
 //!    (condition-driven when any section carries a `[>=100]`-style
 //!    condition, positional fall-through otherwise).
 //! 3. The chosen section's [`SectionKind`](section::SectionKind) dispatches
 //!    to one of [`number_formatter::format_number_body`],
-//!    [`date_formatter::format_date_body`],
-//!    [`date_formatter::format_elapsed_body`], or
-//!    [`general_formatter::format_general`].
+//!    [`date_formatter::format_date_body`], or
+//!    [`date_formatter::format_elapsed_body`].
 //!
-//! # Legacy classifier (category-only consumers)
+//! Numbers without a display format go through [`format_unstyled_number`]
+//! instead, which works on the stored text.
 //!
-//! The [`legacy`] module is retained as a category classifier only —
-//! `CellNumberFormat` routes Default/Text short-circuits in
-//! `sheets::raw` and keys the Date detection in
-//! `cell_requires_workbook_decoder`. All numeric rendering goes through
-//! [`format_value`].
+//! # Legacy classifier
+//!
+//! The [`legacy`] module only tells `sheets::raw` which cells are formatted
+//! as text (`@`). All numeric rendering goes through [`format_value`].
 //!
 //! # Why a degradation contract
 //!
@@ -44,6 +42,8 @@ mod legacy;
 // `format_value` below — split_format + select_section_index drive the
 // per-kind dispatch.
 mod section;
+// Decimal digits of a value: rounding, percent and scaling.
+mod decimal;
 // POI-aligned CellNumberFormatter reimplementation (#40). Consumes a
 // Number-kind section body produced by `section::split_format` and
 // renders against an abs-value plus a prepend_minus flag. Wired into
@@ -89,10 +89,7 @@ mod ssf_fixtures;
 
 // `parse_excel_number_format` and the `CellNumberFormat` enum survive
 // from the original classifier implementation as the workbook-style category:
-// `sheets::raw::read_raw_cell_content` short-circuits Default/Text back
-// to the raw `value_text`, and `cell_requires_workbook_decoder` keys
-// off Date for cell-type routing. Both consumers only need the coarse
-// category — the raw format code goes through `format_value` below.
+// `sheets::raw::numeric_text` keeps the stored text of `Text` cells.
 pub(crate) use legacy::{CellNumberFormat, parse_excel_number_format};
 
 // Re-export the new contract types. These are plumbed into the emission
@@ -100,14 +97,15 @@ pub(crate) use legacy::{CellNumberFormat, parse_excel_number_format};
 // `Warning` channel (see `push_format_warnings_into` /
 // `format_warning_histogram` at the end of this module).
 pub(crate) use contract::{FormatOptions, FormatWarning, FormatWarningKind, FormattedValue};
+pub(crate) use general_formatter::format_unstyled_number;
 
 use std::collections::HashMap;
 
 use crate::error::{Warning, WarningKind};
 use date_formatter::{format_date_body, format_elapsed_body};
-use general_formatter::format_general;
+use general_formatter::{format_general, format_general_exact};
 use number_formatter::format_number_body;
-use section::{ParsedFormat, SectionKind, select_section_index, split_format};
+use section::{SectionKind, select_section_index, split_format};
 
 /// POI-aligned formatter entry point.
 ///
@@ -119,89 +117,84 @@ use section::{ParsedFormat, SectionKind, select_section_index, split_format};
 ///
 /// 1. [`split_format`] splits the code into up to four POI-style
 ///    [`FormatSection`](section::FormatSection)s, honouring
-///    quoted literals and bracket prefixes.
+///    quoted literals and brackets.
 /// 2. [`select_section_index`] picks the section that applies to
 ///    `value` (condition-driven when any section has a `[>=100]`-style
 ///    condition, positional fall-through otherwise).
 /// 3. The chosen section's [`has_sign`](section::FormatSection) flag
-///    decides whether the body carries its own sign literal: when
-///    `has_sign` is true the caller feeds `|value|` to the body
-///    formatter *without* prepending a minus (the body's literal `-`
-///    or `(…)` renders the sign); when `has_sign` is false and the
-///    value is negative, the caller prepends a minus itself. This is
-///    the exact rule that fixes the `-+1bps` / `(-$5.00)` double-sign
-///    defects.
-/// 4. The body is dispatched by [`SectionKind`]: Number bodies go to
-///    [`format_number_body`], Date bodies to [`format_date_body`],
-///    Elapsed bodies to [`format_elapsed_body`], General to
-///    [`format_general`], Text to the raw-text passthrough (for
-///    numeric values the Text kind renders the float via General).
+///    tells whether a negative value gets its minus from the body, as in
+///    `(0.00)`, or needs one prepended. The body formatters only ever see
+///    `|value|`.
+/// 4. The body is dispatched by [`SectionKind`]. A Text section on a
+///    number renders the number itself.
 ///
 /// # Degradation contract
 ///
-/// The engine never refuses to produce text. When the section splitter
-/// fails to tokenise a malformed code, or when a per-kind formatter
-/// returns an `Err` on grammar it cannot resolve (e.g. an unterminated
-/// quoted literal, a trailing backslash, or a `/` fraction marker with
-/// no numerator placeholder), the returned [`FormattedValue`] carries
+/// The engine never refuses to produce text. When the code is malformed or
+/// the value has no rendering under it (a negative or far-future date, which
+/// Excel fills with `#`), the returned [`FormattedValue`] carries
 /// the General-formatted text plus a [`FormatWarning`] describing the
 /// degradation. Callers consume the warnings via
 /// [`push_format_warnings_into`] to surface them into the crate-wide
 /// `Warning` channel.
 pub(crate) fn format_value(value: f64, format_code: &str, opts: &FormatOptions) -> FormattedValue {
-    let trimmed = format_code.trim();
-    // Empty / General sentinel short-circuits straight to the General
-    // formatter. Section splitting an empty code would produce a single
-    // empty Number section that renders as "" — worse than the explicit
-    // "1234.5" General renders.
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("general") {
+    if !value.is_finite() || is_general_code(format_code) {
         return FormattedValue::clean(format_general(value));
     }
-
-    let parsed: ParsedFormat = match split_format(format_code) {
-        Ok(parsed) => parsed,
-        Err(fw) => {
-            // Malformed grammar — fall back to General, preserving the
-            // original warning kind so telemetry can distinguish
-            // MalformedFormatCode from UnhandledNumberFormat.
-            return FormattedValue::with_warning(format_general(value), fw);
+    match render(value, format_code, opts) {
+        Ok(text) => FormattedValue::clean(text),
+        Err(mut warning) => {
+            // The formatters know neither the whole code nor the signed value.
+            warning.raw_value = value.to_string();
+            if warning.format_code.is_empty() {
+                warning.format_code = format_code.to_string();
+            }
+            FormattedValue::with_warning(format_general(value), warning)
         }
-    };
-
-    if parsed.sections.is_empty() {
-        return FormattedValue::clean(format_general(value));
     }
+}
 
-    let idx = select_section_index(&parsed, value);
-    let section = &parsed.sections[idx];
+/// Whether a format code leaves the value undecorated.
+pub(crate) fn is_general_code(format_code: &str) -> bool {
+    let trimmed = format_code.trim();
+    trimmed.is_empty() || trimmed.eq_ignore_ascii_case("general")
+}
 
-    // POI's sign handling: when the body carries a literal `-` / `(` /
-    // `)`, the formatter receives |value| and does NOT prepend a minus
-    // (the body's literal draws the sign). Otherwise — i.e. no sign
-    // literal in the body — a negative value prepends a minus.
+fn render(value: f64, format_code: &str, opts: &FormatOptions) -> Result<String, FormatWarning> {
+    let parsed = split_format(format_code)?;
+    let section = &parsed.sections[select_section_index(&parsed, value)];
     let abs_value = value.abs();
     let prepend_minus = value < 0.0 && !section.has_sign;
 
-    match section.kind {
-        SectionKind::Number => match format_number_body(abs_value, prepend_minus, &section.body) {
-            Ok(text) => FormattedValue::clean(text),
-            Err(fw) => FormattedValue::with_warning(format_general(value), fw),
-        },
-        SectionKind::Date => match format_date_body(abs_value, &section.body, opts.date_1904) {
-            Ok(text) => FormattedValue::clean(text),
-            Err(fw) => FormattedValue::with_warning(format_general(value), fw),
-        },
-        SectionKind::Elapsed => match format_elapsed_body(abs_value, &section.body) {
-            Ok(text) => FormattedValue::clean(text),
-            Err(fw) => FormattedValue::with_warning(format_general(value), fw),
-        },
-        SectionKind::General => FormattedValue::clean(format_general(value)),
-        // Text-kind section on a numeric value: POI renders the numeric
-        // via General (the `@` placeholder substitutes the raw cell text,
-        // but a numeric cell has no raw text — the General renderer is
-        // the nearest faithful form).
-        SectionKind::Text => FormattedValue::clean(format_general(value)),
-    }
+    let time = match section.kind {
+        SectionKind::Number => return format_number_body(abs_value, prepend_minus, &section.body),
+        SectionKind::General if !section.body.trim().is_empty() => {
+            return format_number_body(abs_value, prepend_minus, &section.body);
+        }
+        SectionKind::General | SectionKind::Text => return Ok(format_general_exact(value)),
+        // Only the 1904 epoch has negative dates and times. A section that
+        // draws the minus of a duration itself, `[h]:mm;-[h]:mm`, asks for
+        // the absolute value.
+        SectionKind::Date | SectionKind::Elapsed
+            if value < 0.0
+                && !opts.date_1904
+                && !(section.has_sign && section.kind == SectionKind::Elapsed) =>
+        {
+            return Err(FormatWarning::new(
+                FormatWarningKind::UnhandledNumberFormat,
+                format_code,
+                value.to_string(),
+                "negative date or time in the 1900 date system",
+            ));
+        }
+        SectionKind::Date => format_date_body(abs_value, &section.body, opts.date_1904)?,
+        SectionKind::Elapsed => format_elapsed_body(abs_value, &section.body)?,
+    };
+    Ok(if prepend_minus {
+        format!("-{time}")
+    } else {
+        time
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -468,6 +461,83 @@ mod tests {
         assert_eq!(fv.text, "42");
         assert_eq!(fv.warnings.len(), 1);
         assert_eq!(fv.warnings[0].kind, FormatWarningKind::MalformedFormatCode);
+    }
+
+    #[test]
+    fn real_world_codes_render_as_excel_shows_them() {
+        let accounting =
+            r#"_-* #,##0.00\ [$€-40C]_-;\-* #,##0.00\ [$€-40C]_-;_-* "-"??\ [$€-40C]_-;_-@_-"#;
+        let cases: &[(&str, f64, &str)] = &[
+            // Currencies, wherever they stand.
+            (r"#,##0.00\ [$€-40C]", 1234.5, "1,234.50 €"),
+            (r"#,##0.00\ [$CHF-100C]", 1234.5, "1,234.50 CHF"),
+            (r"0\ [$USD]", 5.0, "5 USD"),
+            (r"0\ [$kr-41D]", 5.0, "5 kr"),
+            (r"#,##0\ [$FCFA]", 1234.5, "1,235 FCFA"),
+            (r"[$€-2]\ #,##0.00", 5.0, "€ 5.00"),
+            ("[$$-409]#,##0.00;[Red]-[$$-409]#,##0.00", -5.0, "-$5.00"),
+            (accounting, 1234.5, " 1,234.50 € "),
+            (accounting, -1234.5, "-1,234.50 € "),
+            (accounting, 0.0, " -   € "),
+            // The minus survives parentheses that do not draw it.
+            ("#,##0_)", -1234.0, "-1,234 "),
+            ("#,##0.00_-", -7.0, "-7.00 "),
+            ("0%_)", -0.05, "-5% "),
+            ("_($* #,##0.00_)", -7.25, " -$7.25 "),
+            (r"0.0\ \(\k\)", -3.0, "-3.0 (k)"),
+            (r"0.00_);\(0.00\)", -3.0, "(3.00)"),
+            // General among literals keeps every digit.
+            (r#"General" kg""#, 5.0, "5 kg"),
+            (r#""Total: "General"#, -1234.5, "-Total: 1234.5"),
+            ("General;[Red]-General", -123_456_789_012.0, "-123456789012"),
+            ("General;[Red]-General", 0.1 + 0.2, "0.3"),
+        ];
+        for &(code, value, expected) in cases {
+            let fv = format_value(value, code, &FormatOptions::default());
+            assert_eq!(fv.text, expected, "{code} on {value}");
+            assert!(fv.warnings.is_empty(), "{code}: {:?}", fv.warnings);
+        }
+    }
+
+    #[test]
+    fn negative_dates_and_times_exist_only_in_the_1904_system() {
+        let cases: &[(&str, f64, &str, Option<&str>)] = &[
+            ("[h]:mm", -0.5, "-12:00", None),
+            ("h:mm", -0.0625, "-1:30", None),
+            (r"yyyy\-mm\-dd", -1.0, "-1904-01-02", None),
+            ("[h]:mm;-[h]:mm", -0.5, "-12:00", Some("-12:00")),
+        ];
+        for &(code, value, in_1904, in_1900) in cases {
+            let fv = format_value(value, code, &FormatOptions { date_1904: true });
+            assert_eq!(fv.text, in_1904, "{code}");
+            assert!(fv.warnings.is_empty(), "{code}");
+
+            let fv = format_value(value, code, &FormatOptions::default());
+            assert_eq!(fv.text, in_1900.unwrap_or(&value.to_string()), "{code}");
+            assert_eq!(fv.warnings.is_empty(), in_1900.is_some(), "{code}");
+        }
+    }
+
+    #[test]
+    fn hostile_codes_and_values_degrade_with_one_warning() {
+        let long = |prefix: &str, c: &str| format!("{prefix}{}", c.repeat(70_000));
+        let cases = [
+            (long("0.", "0"), 1.5, "1.5"),
+            (long("0E+", "0"), 1.5, "1.5"),
+            (long("ss.", "0"), 1.5, "1.5"),
+            (long("# ?/", "?"), 1.5, "1.5"),
+            ("yyyy-mm-dd".to_string(), 1e10, "10000000000"),
+        ];
+        for (code, value, expected) in cases {
+            let fv = format_value(value, &code, &FormatOptions::default());
+            assert_eq!(fv.text, expected);
+            assert_eq!(fv.warnings.len(), 1);
+            assert_eq!(
+                fv.warnings[0].kind,
+                FormatWarningKind::UnhandledNumberFormat
+            );
+            assert_eq!(fv.warnings[0].raw_value, value.to_string());
+        }
     }
 
     // -----------------------------------------------------------------------

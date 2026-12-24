@@ -51,9 +51,8 @@ pub(crate) struct RawChar {
     /// mainstream PDF extractors (pdfminer.six, pdfplumber, PdfPig); see
     /// ATTRIBUTION.md.
     pub advance_width: f32,
-    /// Per-character rotation in degrees (0-360, clockwise from horizontal).
-    /// Computed from the text transformation matrix: atan2(b, a).
-    /// 0 = normal, 90 = vertical top-to-bottom, 270 = vertical bottom-to-top.
+    /// Lean of the baseline in degrees, counter-clockwise, within the frame the
+    /// character is measured in: atan2(b, a) of the text matrix.
     pub rotation_degrees: f32,
     /// Marked Content ID — links this character to a Tagged PDF structure tree node.
     /// Used by the structure engine for semantic hints (headings, paragraphs, etc.).

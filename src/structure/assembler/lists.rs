@@ -1,4 +1,4 @@
-use super::types::ListItemAcc;
+use super::types::{ListItemAcc, ListItemSpec};
 use super::*;
 
 impl Assembler {
@@ -6,11 +6,15 @@ impl Assembler {
         &mut self,
         prim: &Primitive,
         page: u32,
-        depth: u8,
-        ordered: bool,
+        item: ListItemSpec,
         confidence: f32,
-        list_group: Option<u32>,
     ) {
+        let ListItemSpec {
+            depth,
+            ordered,
+            group: list_group,
+            number,
+        } = item;
         // Close the current list and open a fresh one whenever the incoming
         // item signals a semantic grouping break:
         //
@@ -66,7 +70,10 @@ impl Assembler {
             list.current_group = list_group;
         }
 
-        let starts_new_item = if list.items.is_empty() || list_group.is_none() {
+        // Only a detector splits one item over several primitives (one per
+        // visual line); a format states each item once.
+        let from_format = matches!(structure_source, StructureSource::HintAssembled);
+        let starts_new_item = if list.items.is_empty() || list_group.is_none() || from_format {
             true
         } else {
             Self::text_starts_list_marker(&text)
@@ -77,6 +84,7 @@ impl Assembler {
             list.items.push(ListItemAcc {
                 text,
                 depth,
+                number,
                 bbox: prim.bbox,
                 page,
                 confidence,
@@ -198,6 +206,11 @@ impl Assembler {
                 item_node
                     .metadata
                     .insert("depth".to_string(), item.depth.to_string());
+            }
+            if let Some(number) = item.number {
+                item_node
+                    .metadata
+                    .insert("number".to_string(), number.to_string());
             }
             list_node.add_child(item_node);
         }

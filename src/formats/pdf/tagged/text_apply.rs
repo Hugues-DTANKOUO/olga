@@ -44,8 +44,10 @@ pub(crate) fn apply_tagged_structure_to_text_spans(
                 pending_structural_hints.push(hint.clone());
             }
             TaggedReadingItem::StructuralEnd { hint } => {
-                if let Some(last_span) = emitted.last_mut() {
-                    add_hint_if_missing(&mut last_span.hints, hint.clone());
+                if pending_structural_hints.pop().is_some() {
+                    // The section holds no text.
+                } else if let Some(last_span) = emitted.last_mut() {
+                    last_span.hints.push(hint.clone());
                 } else {
                     stats.unapplied_structural_hint_count += 1;
                 }
@@ -143,9 +145,7 @@ fn attach_pending_structural_hints(
     hints: &mut Vec<SemanticHint>,
     pending_structural_hints: &mut Vec<SemanticHint>,
 ) {
-    for hint in pending_structural_hints.drain(..) {
-        add_hint_if_missing(hints, hint);
-    }
+    hints.append(pending_structural_hints);
 }
 
 fn synthesize_actual_text_span(actual_text: &str, descendants: &[TextSpan]) -> Option<TextSpan> {

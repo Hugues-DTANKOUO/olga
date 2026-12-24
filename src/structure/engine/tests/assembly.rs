@@ -63,6 +63,7 @@ fn list_assembly_through_engine() {
                 depth: 0,
                 ordered: false,
                 list_group: None,
+                number: None,
             },
         ),
         hinted(
@@ -71,6 +72,7 @@ fn list_assembly_through_engine() {
                 depth: 0,
                 ordered: false,
                 list_group: None,
+                number: None,
             },
         ),
     ];
@@ -104,11 +106,13 @@ fn section_nesting_through_engine() {
         NodeKind::Section { level } => assert_eq!(*level, 1),
         other => panic!("expected Section, got {:?}", other),
     }
-    assert_eq!(result.root.children[0].children.len(), 1);
-    assert!(matches!(
-        result.root.children[0].children[0].kind,
-        NodeKind::Paragraph { .. }
-    ));
+    // The marks sit on the first and last contents, which are kept.
+    let texts: Vec<_> = result.root.children[0]
+        .children
+        .iter()
+        .filter_map(|node| node.text())
+        .collect();
+    assert_eq!(texts, ["Section Start", "Section body.", "Section End"]);
 }
 
 #[test]

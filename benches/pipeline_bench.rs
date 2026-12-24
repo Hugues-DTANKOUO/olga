@@ -3,7 +3,9 @@
 //! Measures the full pipeline (FormatDecoder::decode → StructureEngine::structure)
 //! on real corpus fixtures to produce comparable per-page timings.
 
-use criterion::{Criterion, black_box, criterion_group, criterion_main};
+use std::hint::black_box;
+
+use criterion::{Criterion, criterion_group, criterion_main};
 use olga::formats::docx::DocxDecoder;
 use olga::formats::html::HtmlDecoder;
 use olga::formats::pdf::PdfDecoder;

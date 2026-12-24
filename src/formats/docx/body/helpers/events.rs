@@ -3,14 +3,14 @@ use std::collections::{BTreeMap, HashSet};
 use quick_xml::events::BytesStart;
 
 use crate::error::{Warning, WarningKind};
-use crate::formats::xml_utils::{attr_value, is_mc_element, is_w_element, local_name};
+use crate::formats::xml_utils::{attr_value, local_name};
 
 use super::super::paragraphs::{capture_docx_drawing_alt_text, capture_docx_drawing_link};
 use super::super::state::{
     CellFinalizeWarningScope, DocxWarningContext, DrawingContext, FlattenedTableContext,
     ScopedIssueKind, ScopedIssueSummary, WarningScopeRef,
 };
-use super::super::tables::{ActiveTableState, FlatteningSummary};
+use super::super::tables::{FlatteningSummary, TableStack};
 use super::super::warnings::{
     docx_story_scope_location, docx_warning_scope, docx_warning_scope_location,
     media_ambiguity_story_scope, record_scoped_issue_summary,
@@ -18,52 +18,31 @@ use super::super::warnings::{
 use super::super::{PartContext, Relationship};
 use super::context::story_id_from_element;
 
-pub(crate) fn handle_docx_mc_choice_start(
-    name: &[u8],
-    qname: &[u8],
-    in_mc_choice: &mut bool,
-    skip_depth: &mut u32,
-) -> bool {
-    if name == b"Choice" && is_mc_element(qname) {
-        *in_mc_choice = true;
-        *skip_depth = 1;
-        return true;
-    }
-    if *in_mc_choice {
-        *skip_depth += 1;
-        return true;
-    }
-    false
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_docx_table_start(
-    table_stack: &mut Vec<ActiveTableState>,
-    flattening_summaries: &mut BTreeMap<(u64, u32, u32), FlatteningSummary>,
+    table_stack: &mut TableStack,
+    flattening_summaries: &mut BTreeMap<(u32, u32, u32), FlatteningSummary>,
     warnings: &mut Vec<Warning>,
     warning_dedup_keys: &mut HashSet<String>,
     part_ctx: PartContext,
     current_story_id: Option<&str>,
     current_page: u32,
-    next_table_id: &mut u64,
+    next_table_id: &mut u32,
 ) {
     let nested_table_context: Option<Vec<FlattenedTableContext>> = table_stack
         .last()
         .and_then(|table| table.current_flattened_child_context());
-    if let Some(context) = nested_table_context.as_ref().and_then(|c| c.last()) {
+    if let Some((row, col)) = table_stack.last().and_then(|table| table.current_cell()) {
         let story_location = docx_story_scope_location(part_ctx, current_story_id, current_page);
         super::super::warnings::push_unique_warning(
             warnings,
             warning_dedup_keys,
-            format!(
-                "nested_table_flattened:{}:{}:{}",
-                story_location, context.row, context.col
-            ),
+            format!("nested_table_flattened:{story_location}:{row}:{col}"),
             Warning {
                 kind: WarningKind::PartialExtraction,
                 message: format!(
-                    "DOCX {} table cell ({}, {}) contains a nested table; inner table semantics are preserved, but parent cell containment is flattened in the Primitive layer",
-                    story_location, context.row, context.col
+                    "DOCX {} table cell ({}, {}) contains a nested table, which is extracted as a table of its own",
+                    story_location, row, col
                 ),
                 page: Some(current_page),
             },
@@ -88,27 +67,19 @@ pub(crate) fn handle_docx_table_start(
                 max_depth: 0,
             });
         summary.nested_table_count += 1;
-        summary.max_depth = summary.max_depth.max(
-            nested_table_context
-                .as_ref()
-                .and_then(|contexts| contexts.last())
-                .map_or(0, |context| context.depth),
-        );
+        summary.max_depth = summary.max_depth.max(table_stack.depth());
     }
 
     let table_id = *next_table_id;
     *next_table_id += 1;
-    table_stack.push(ActiveTableState::new(
-        table_id,
-        nested_table_context.unwrap_or_default(),
-    ));
+    table_stack.open(table_id, nested_table_context.unwrap_or_default());
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_docx_hyperlink_start(
     e: &BytesStart<'_>,
     rels: &std::collections::HashMap<String, Relationship>,
-    table_stack: &[ActiveTableState],
+    table_stack: &TableStack,
     part_ctx: PartContext,
     current_story_id: Option<&str>,
     current_page: u32,
@@ -117,8 +88,8 @@ pub(crate) fn handle_docx_hyperlink_start(
     scoped_issue_summaries: &mut BTreeMap<String, ScopedIssueSummary>,
 ) {
     for attr in e.attributes().flatten() {
-        let k = local_name(attr.key.as_ref());
-        if k == b"id" {
+        let k = local_name(attr.key);
+        if k == "id" {
             let rid = attr_value(&attr);
             if let Some(rel) = rels.get(&rid) {
                 if rel.is_external {
@@ -167,39 +138,32 @@ pub(crate) fn handle_docx_hyperlink_start(
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_docx_tracked_change_start(
-    name: &[u8],
-    qname: &[u8],
-    table_stack: &[ActiveTableState],
+    name: &str,
+    table_stack: &TableStack,
     part_ctx: PartContext,
     current_story_id: Option<&str>,
     current_page: u32,
-    in_del: &mut bool,
     warnings: &mut Vec<Warning>,
     scoped_issue_summaries: &mut BTreeMap<String, ScopedIssueSummary>,
 ) {
-    if !is_w_element(qname) {
-        return;
-    }
-
-    let Some((message, issue_kind, set_in_del)) = (match name {
-        b"del" => Some((
+    let (message, issue_kind) = match name {
+        "del" => (
             "skipped a deletion (tracked change)",
             ScopedIssueKind::TrackedDeletionSkipped,
-            true,
-        )),
-        b"ins" => Some((
+        ),
+        "moveFrom" => (
+            "skipped the former place of moved text (tracked change)",
+            ScopedIssueKind::TrackedDeletionSkipped,
+        ),
+        "moveTo" => (
+            "accepted moved text at its new place (tracked change)",
+            ScopedIssueKind::TrackedInsertionAccepted,
+        ),
+        _ => (
             "accepted an insertion (tracked change)",
             ScopedIssueKind::TrackedInsertionAccepted,
-            false,
-        )),
-        _ => None,
-    }) else {
-        return;
+        ),
     };
-
-    if set_in_del {
-        *in_del = true;
-    }
     let (scope_key, warning_scope) =
         docx_warning_scope(table_stack, part_ctx, current_story_id, current_page);
     warnings.push(Warning {
@@ -230,7 +194,7 @@ pub(crate) fn handle_docx_drawing_hyperlink(
     current_drawing: Option<&mut DrawingContext>,
     e: &BytesStart<'_>,
     rels: &std::collections::HashMap<String, Relationship>,
-    table_stack: &[ActiveTableState],
+    table_stack: &TableStack,
     part_ctx: PartContext,
     current_story_id: Option<&str>,
     current_page: u32,
@@ -257,30 +221,12 @@ pub(crate) fn handle_docx_drawing_hyperlink(
     );
 }
 
-pub(crate) fn handle_page_break(
-    name: &[u8],
-    e: &BytesStart<'_>,
-    current_page: &mut u32,
-    y_position: &mut f32,
-) {
-    if name != b"br" || !is_w_element(e.name().as_ref()) {
-        return;
-    }
-
-    for attr in e.attributes().flatten() {
-        if local_name(attr.key.as_ref()) == b"type" && attr_value(&attr) == "page" {
-            *current_page += 1;
-            *y_position = 0.0;
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn handle_docx_reference(
     para: &mut super::super::ParagraphContext,
-    name: &[u8],
+    name: &str,
     e: &BytesStart<'_>,
-    table_stack: &[ActiveTableState],
+    table_stack: &TableStack,
     part_ctx: PartContext,
     current_story_id: Option<&str>,
     current_page: u32,
@@ -288,7 +234,7 @@ pub(crate) fn handle_docx_reference(
     scoped_issue_summaries: &mut BTreeMap<String, ScopedIssueSummary>,
 ) {
     match name {
-        b"footnoteReference" | b"endnoteReference" if is_w_element(e.name().as_ref()) => {
+        "footnoteReference" | "endnoteReference" => {
             if let Some(id) = story_id_from_element(e) {
                 para.footnote_refs.push(id);
             } else {
@@ -311,7 +257,7 @@ pub(crate) fn handle_docx_reference(
                 );
             }
         }
-        b"commentReference" if is_w_element(e.name().as_ref()) => {
+        "commentReference" => {
             if let Some(id) = story_id_from_element(e) {
                 para.comment_refs.push(id);
             } else {
@@ -339,7 +285,7 @@ pub(crate) fn handle_docx_reference(
 }
 
 pub(crate) fn finalize_active_table_cell_properties(
-    table_stack: &mut [ActiveTableState],
+    table_stack: &mut TableStack,
     part_ctx: PartContext,
     current_story_id: Option<&str>,
     current_page: u32,

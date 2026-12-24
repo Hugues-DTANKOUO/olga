@@ -5,10 +5,11 @@ use pdf_oxide::content::GraphicsStateStack;
 use pdf_oxide::elements::PathContent;
 use pdf_oxide::extractors::text::ArtifactType;
 use pdf_oxide::geometry::{Point as PdfPoint, Rect as PdfRect};
-use pdf_oxide::object::ObjectRef;
+use pdf_oxide::object::Object;
 
 use crate::error::{Warning, WarningKind};
 
+use super::forms::FormWalk;
 use super::marked_content::{MarkedContentContext, describe_artifact_kind};
 use super::types::RawPath;
 
@@ -16,6 +17,7 @@ pub(super) mod classify;
 mod geometry;
 pub(super) mod scan;
 
+const SCAN_PURPOSE: &str = "scanning PDF vector artifacts";
 const LINE_TOLERANCE_PT: f32 = 2.0;
 const PATH_ARTIFACT_MATCH_TOLERANCE_PT: f32 = 1.0;
 
@@ -56,9 +58,8 @@ impl ArtifactPathBuilder {
     }
 }
 
-#[derive(Debug)]
 pub(super) struct PathArtifactScanState<'a> {
-    pub(super) xobject_stack: Vec<ObjectRef>,
+    pub(super) forms: FormWalk,
     pub(super) marked_content_stack: Vec<MarkedContentContext>,
     pub(super) graphics_state_stack: GraphicsStateStack,
     pub(super) current_path: ArtifactPathBuilder,
@@ -71,7 +72,7 @@ pub(super) struct PathArtifactScanState<'a> {
 impl<'a> PathArtifactScanState<'a> {
     pub(super) fn new(page_num: u32, warnings: &'a mut Vec<Warning>) -> Self {
         Self {
-            xobject_stack: Vec::new(),
+            forms: FormWalk::new(SCAN_PURPOSE, page_num),
             marked_content_stack: Vec::new(),
             graphics_state_stack: GraphicsStateStack::new(),
             current_path: ArtifactPathBuilder::default(),
@@ -92,12 +93,12 @@ impl<'a> PathArtifactScanState<'a> {
 }
 
 pub(super) fn scan_page_artifact_paths(
-    doc: &mut PdfDocument,
-    page_idx: usize,
+    doc: &PdfDocument,
+    page: u32,
+    resources: &Object,
     warnings: &mut Vec<Warning>,
-    cached_resources: Option<&pdf_oxide::object::Object>,
 ) -> Option<Vec<ArtifactPathCandidate>> {
-    scan::scan_page_artifact_paths(doc, page_idx, warnings, cached_resources)
+    scan::scan_page_artifact_paths(doc, page, resources, warnings)
 }
 
 pub(super) fn filter_artifact_paths(

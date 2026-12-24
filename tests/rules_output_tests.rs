@@ -240,7 +240,7 @@ fn longest_run(s: &str, c: char) -> usize {
 #[test]
 fn spatial_horizontal_line_renders_as_dashes() {
     let pdf = horizontal_line_pdf();
-    let pages = spatial::render_from_bytes(&pdf, &SpatialConfig::default());
+    let pages = spatial::render_from_bytes(&pdf, &SpatialConfig::default()).expect("renders");
     assert!(!pages.is_empty(), "expected at least one page");
 
     let lines = output_lines(&pages);
@@ -254,7 +254,7 @@ fn spatial_horizontal_line_renders_as_dashes() {
 #[test]
 fn spatial_vertical_line_renders_as_pipes() {
     let pdf = vertical_line_pdf();
-    let pages = spatial::render_from_bytes(&pdf, &SpatialConfig::default());
+    let pages = spatial::render_from_bytes(&pdf, &SpatialConfig::default()).expect("renders");
     assert!(!pages.is_empty(), "expected at least one page");
 
     let lines = output_lines(&pages);
@@ -268,7 +268,7 @@ fn spatial_vertical_line_renders_as_pipes() {
 #[test]
 fn spatial_stroked_rect_renders_all_four_edges() {
     let pdf = stroked_rect_pdf();
-    let pages = spatial::render_from_bytes(&pdf, &SpatialConfig::default());
+    let pages = spatial::render_from_bytes(&pdf, &SpatialConfig::default()).expect("renders");
     assert!(!pages.is_empty());
 
     let lines = output_lines(&pages);
@@ -299,7 +299,7 @@ fn spatial_stroked_rect_renders_all_four_edges() {
 #[test]
 fn spatial_grid_preserves_both_axes() {
     let pdf = grid_pdf();
-    let pages = spatial::render_from_bytes(&pdf, &SpatialConfig::default());
+    let pages = spatial::render_from_bytes(&pdf, &SpatialConfig::default()).expect("renders");
     assert!(!pages.is_empty());
 
     let lines = output_lines(&pages);
@@ -334,7 +334,7 @@ fn spatial_micro_mesh_does_not_produce_barcode_artifact() {
     // and the mesh disappears entirely (geometrically faithful: the
     // whole region is smaller than a single terminal character).
     let pdf = micro_mesh_pdf();
-    let pages = spatial::render_from_bytes(&pdf, &SpatialConfig::default());
+    let pages = spatial::render_from_bytes(&pdf, &SpatialConfig::default()).expect("renders");
     assert!(!pages.is_empty());
 
     let lines = output_lines(&pages);
@@ -367,7 +367,7 @@ fn spatial_micro_mesh_does_not_produce_barcode_artifact() {
 #[test]
 fn spatial_oblique_line_is_dropped() {
     let pdf = oblique_line_pdf();
-    let pages = spatial::render_from_bytes(&pdf, &SpatialConfig::default());
+    let pages = spatial::render_from_bytes(&pdf, &SpatialConfig::default()).expect("renders");
     assert!(!pages.is_empty());
 
     let lines = output_lines(&pages);
@@ -389,7 +389,7 @@ fn spatial_oblique_line_is_dropped() {
 #[test]
 fn markdown_horizontal_line_renders_as_dashes() {
     let pdf = horizontal_line_pdf();
-    let pages = markdown::render_from_bytes(&pdf, &MarkdownConfig::default());
+    let pages = markdown::render_from_bytes(&pdf, &MarkdownConfig::default()).expect("renders");
     assert!(!pages.is_empty());
 
     let lines = md_output_lines(&pages);
@@ -403,7 +403,7 @@ fn markdown_horizontal_line_renders_as_dashes() {
 #[test]
 fn markdown_vertical_line_renders_as_pipes() {
     let pdf = vertical_line_pdf();
-    let pages = markdown::render_from_bytes(&pdf, &MarkdownConfig::default());
+    let pages = markdown::render_from_bytes(&pdf, &MarkdownConfig::default()).expect("renders");
     assert!(!pages.is_empty());
 
     let lines = md_output_lines(&pages);
@@ -420,7 +420,7 @@ fn markdown_rules_do_not_gain_formatting() {
     // `-` characters, even when the surrounding text is bold / italic /
     // linked elsewhere.
     let pdf = horizontal_line_pdf();
-    let pages = markdown::render_from_bytes(&pdf, &MarkdownConfig::default());
+    let pages = markdown::render_from_bytes(&pdf, &MarkdownConfig::default()).expect("renders");
     let lines = md_output_lines(&pages);
     let dash_line = lines
         .iter()
@@ -440,7 +440,7 @@ fn markdown_micro_mesh_does_not_produce_barcode_artifact() {
     // Mirror of the spatial regression guard: the markdown renderer
     // shares the same calibration, so the same mesh must stay dropped.
     let pdf = micro_mesh_pdf();
-    let pages = markdown::render_from_bytes(&pdf, &MarkdownConfig::default());
+    let pages = markdown::render_from_bytes(&pdf, &MarkdownConfig::default()).expect("renders");
     assert!(!pages.is_empty());
 
     let lines = md_output_lines(&pages);
@@ -469,7 +469,7 @@ fn markdown_micro_mesh_does_not_produce_barcode_artifact() {
 #[test]
 fn markdown_oblique_line_is_dropped() {
     let pdf = oblique_line_pdf();
-    let pages = markdown::render_from_bytes(&pdf, &MarkdownConfig::default());
+    let pages = markdown::render_from_bytes(&pdf, &MarkdownConfig::default()).expect("renders");
     let lines = md_output_lines(&pages);
     for l in &lines {
         assert!(
@@ -549,7 +549,7 @@ fn spatial_bottom_boundary_rows_do_not_collide() {
         target_cols_override: FOOTER_TEST_TARGET_COLS,
         profile: false,
     };
-    let pages = spatial::render_from_bytes(&pdf, &config);
+    let pages = spatial::render_from_bytes(&pdf, &config).expect("renders");
     assert!(!pages.is_empty(), "expected at least one page");
 
     let lines = output_lines(&pages);
@@ -563,7 +563,7 @@ fn markdown_bottom_boundary_rows_do_not_collide() {
         target_cols_override: FOOTER_TEST_TARGET_COLS,
         profile: false,
     };
-    let pages = markdown::render_from_bytes(&pdf, &config);
+    let pages = markdown::render_from_bytes(&pdf, &config).expect("renders");
     assert!(!pages.is_empty(), "expected at least one page");
 
     let lines = md_output_lines(&pages);

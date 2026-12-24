@@ -27,6 +27,8 @@ pub mod json;
 #[cfg(feature = "pdf")]
 pub mod markdown;
 pub mod md_tree;
+#[cfg(feature = "pdf")]
+pub(crate) mod pdf_grid;
 pub mod prim_spatial;
 #[cfg(feature = "pdf")]
 pub(crate) mod row_cluster;
@@ -34,7 +36,9 @@ pub(crate) mod row_cluster;
 pub(crate) mod rules;
 #[cfg(feature = "pdf")]
 pub mod spatial;
+pub(crate) mod table_grid;
 pub mod text_tree;
+mod tree_layout;
 
 /// Output format selection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

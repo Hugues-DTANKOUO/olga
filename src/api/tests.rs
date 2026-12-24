@@ -678,7 +678,6 @@ fn brick_c_accessors_are_non_invasive() {
 #[allow(dead_code)]
 fn health_issue_kind(issue: &HealthIssue) -> &'static str {
     match issue {
-        HealthIssue::Encrypted => "Encrypted",
         HealthIssue::EmptyContent => "EmptyContent",
         HealthIssue::DecodeFailed => "DecodeFailed",
         HealthIssue::ApproximatePagination { .. } => "ApproximatePagination",
@@ -857,48 +856,27 @@ fn processability_serializes_round_trip_via_serde() {
 // Processability — low-level constructors
 // ---------------------------------------------------------------------------
 //
-// The constructor `Document::from_bytes_with_format` currently rejects
-// encrypted documents up-front, so `from_blocked_metadata` and
-// `from_decode_failure` are not reachable through the public surface today.
-// They exist as defense-in-depth for future loosening (e.g., an API that
-// surfaces a health report *before* refusing to construct). We exercise them
-// directly so the classification stays correct whatever path feeds them.
+// A document whose metadata reads but whose content does not is hard to come
+// by, so the report for it is exercised directly.
 
 #[allow(dead_code)]
-fn synthetic_metadata(
-    pages: u32,
-    encrypted: bool,
-    extraction: bool,
-) -> crate::model::DocumentMetadata {
+fn synthetic_metadata(pages: u32) -> crate::model::DocumentMetadata {
     use crate::model::{DocumentFormat, PaginationBasis, PaginationProvenance};
     crate::model::DocumentMetadata {
         format: DocumentFormat::Pdf,
         page_count: pages,
         page_count_provenance: PaginationProvenance::observed(PaginationBasis::PhysicalPages),
         page_dimensions: Vec::new(),
-        encrypted,
-        text_extraction_allowed: extraction,
+        encrypted: false,
+        text_extraction_allowed: true,
         file_size: 0,
         title: None,
     }
 }
 
 #[test]
-fn processability_from_blocked_metadata_flags_encrypted() {
-    let meta = synthetic_metadata(5, true, false);
-    let report = super::processability::from_blocked_metadata(&meta);
-    assert_eq!(report.health, Health::Blocked);
-    assert!(!report.is_processable);
-    assert_eq!(report.blockers, vec![HealthIssue::Encrypted]);
-    assert!(report.degradations.is_empty());
-    assert_eq!(report.pages_total, 5);
-    assert_eq!(report.pages_with_content, 0);
-    assert_eq!(report.warning_count, 0);
-}
-
-#[test]
 fn processability_from_decode_failure_flags_decode_failed() {
-    let meta = synthetic_metadata(3, false, true);
+    let meta = synthetic_metadata(3);
     let report = super::processability::from_decode_failure(&meta);
     assert_eq!(report.health, Health::Blocked);
     assert!(!report.is_processable);
@@ -910,7 +888,7 @@ fn processability_from_decode_failure_flags_decode_failed() {
 
 #[test]
 fn processability_from_inputs_reports_ok_on_clean_signals() {
-    let meta = synthetic_metadata(2, false, true);
+    let meta = synthetic_metadata(2);
     let report = super::processability::from_inputs(super::processability::Inputs {
         metadata: &meta,
         warnings: &[],
@@ -928,7 +906,7 @@ fn processability_from_inputs_reports_ok_on_clean_signals() {
 
 #[test]
 fn processability_from_inputs_blocks_on_empty_content() {
-    let meta = synthetic_metadata(3, false, true);
+    let meta = synthetic_metadata(3);
     let report = super::processability::from_inputs(super::processability::Inputs {
         metadata: &meta,
         warnings: &[],
@@ -942,7 +920,7 @@ fn processability_from_inputs_blocks_on_empty_content() {
 
 #[test]
 fn processability_from_inputs_flags_heuristic_structure_as_degradation() {
-    let meta = synthetic_metadata(4, false, true);
+    let meta = synthetic_metadata(4);
     let report = super::processability::from_inputs(super::processability::Inputs {
         metadata: &meta,
         warnings: &[],
@@ -960,7 +938,7 @@ fn processability_from_inputs_flags_heuristic_structure_as_degradation() {
 #[test]
 fn processability_from_inputs_groups_warnings_deterministically() {
     use crate::error::{Warning, WarningKind};
-    let meta = synthetic_metadata(1, false, true);
+    let meta = synthetic_metadata(1);
     let warnings = vec![
         Warning {
             kind: WarningKind::MissingPart,

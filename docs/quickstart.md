@@ -60,8 +60,10 @@ elsewhere:
 
 - `EmptyContent` — a scanned PDF (or any document with no native
   text). Send it through OCR first, then re-open the result.
-- `Encrypted` — password-protected input. Decrypt, then re-open.
-- `DecodeFailed` — the source is malformed or truncated.
+- `DecodeFailed` — the metadata could be read but not the content.
+
+A file that needs a password, or that is too damaged to read at all, is
+refused earlier: `Document.open` raises `OlgaError`.
 
 **Degradations** mean Olga can still produce output but fidelity
 drops on specific axes (heuristic structure, approximate pagination,
@@ -96,6 +98,38 @@ The top-level shape is `DocumentJson` and every node is one of sixteen
 variants in the `JsonElement` union — see the
 [JSON tree reference](./api/json_tree.md) for the full schema. Mypy
 narrows each branch to the exact variant its `type` literal identifies.
+
+## Compressing a PDF
+
+```python
+from pathlib import Path
+
+data, report = olgadoc.compress_pdf(
+    Path("scan.pdf").read_bytes(),
+    target_size=4_000_000,        # optional: what a form accepts
+)
+Path("scan.small.pdf").write_bytes(data)
+if report["target_met"] is False:
+    print("as small as it gets while staying readable")
+```
+
+The work stays on the calling thread. On a machine that has processors to
+spare, ask for more with `threads`, which gives the same bytes, or
+compress several documents side by side. Olga releases the GIL, so threads
+are enough:
+
+```python
+from concurrent.futures import ThreadPoolExecutor
+
+def compress(path: Path) -> None:
+    data, _ = olgadoc.compress_pdf(path.read_bytes())
+    path.with_suffix(".small.pdf").write_bytes(data)
+
+with ThreadPoolExecutor(max_workers=4) as pool:
+    list(pool.map(compress, Path("scans").glob("*.pdf")))
+```
+
+Each page takes up to about 100 MB of memory while it is compressed.
 
 ## Next steps
 

@@ -5,25 +5,28 @@ use crate::model::*;
 use crate::pipeline::PrimitiveSink;
 
 use super::super::super::types::{
-    NumberingLevel, ParagraphAlignment, ParagraphContext, PartContext, ResolvedStyle,
+    ParagraphAlignment, ParagraphContext, PartContext, ResolvedStyle, RunContext,
 };
 use super::super::helpers::push_hint_once;
 use super::super::state::{
-    DocxWarningContext, MediaAmbiguitySummary, ScopedIssueKind, ScopedIssueSummary, WarningScopeRef,
+    DocxWarningContext, MediaAmbiguitySummary, ScopedIssueKind, ScopedIssueSummary,
 };
-use super::super::tables::ActiveTableState;
+use super::super::tables::TableStack;
 use super::super::warnings::{
     docx_warning_scope, docx_warning_scope_key, docx_warning_scope_location, push_unique_warning,
-    record_media_ambiguity_summary, record_scoped_issue_summary, warn_unresolved_docx_numbering,
+    record_media_ambiguity_summary, record_scoped_issue_summary,
 };
-use super::semantics::resolve_docx_paragraph_container_hints;
+use super::semantics::resolve_docx_paragraph_role;
 
 pub(in super::super) fn attach_link_hint(
     mut prim: Primitive,
     hyperlink_url: Option<String>,
 ) -> Primitive {
     if let Some(url) = hyperlink_url {
-        push_hint_once(&mut prim, SemanticHint::from_format(HintKind::Link { url }));
+        push_hint_once(
+            &mut prim,
+            SemanticHint::from_format(HintKind::Link { url, text: None }),
+        );
     }
     prim
 }
@@ -33,7 +36,7 @@ pub(in super::super) fn attach_docx_media_structural_hints(
     part_ctx: PartContext,
     current_story_id: Option<&str>,
     in_textbox: bool,
-    table_stack: &[ActiveTableState],
+    table_stack: &TableStack,
     warning_ctx: &mut DocxWarningContext<'_>,
 ) {
     match part_ctx {
@@ -95,8 +98,7 @@ pub(in super::super) fn attach_docx_media_structural_hints(
 pub(in super::super) fn emit_pending_paragraph_media(
     para: &mut ParagraphContext,
     styles: &HashMap<String, ResolvedStyle>,
-    numbering: &HashMap<(String, u8), NumberingLevel>,
-    table_stack: &mut [ActiveTableState],
+    table_stack: &mut TableStack,
     primitives: &mut impl PrimitiveSink,
     part_ctx: PartContext,
     current_page: u32,
@@ -117,35 +119,17 @@ pub(in super::super) fn emit_pending_paragraph_media(
         para.story_id.as_deref(),
         current_page,
     );
-    let has_text = para.runs.iter().any(|run| !run.text.is_empty());
-    if !has_text {
+    let has_text = para.has_text();
+    let role = {
         let mut warning_ctx = DocxWarningContext {
             warnings,
             current_page,
             scoped_issue_summaries,
             warning_dedup_keys,
         };
-        warn_unresolved_docx_numbering(
-            para,
-            numbering,
-            WarningScopeRef {
-                key: &warning_scope_key,
-                location: &warning_scope,
-            },
-            &mut warning_ctx,
-        );
-    }
-    let paragraph_hints = {
-        let mut warning_ctx = DocxWarningContext {
-            warnings,
-            current_page,
-            scoped_issue_summaries,
-            warning_dedup_keys,
-        };
-        resolve_docx_paragraph_container_hints(
+        resolve_docx_paragraph_role(
             para,
             styles,
-            numbering,
             &warning_scope_key,
             &warning_scope,
             &mut warning_ctx,
@@ -153,9 +137,7 @@ pub(in super::super) fn emit_pending_paragraph_media(
         )
     };
     for primitive in &mut para.pending_media {
-        for hint in &paragraph_hints {
-            push_hint_once(primitive, hint.clone());
-        }
+        push_hint_once(primitive, role.clone());
     }
 
     let has_annotations = !para.footnote_refs.is_empty() || !para.comment_refs.is_empty();
@@ -203,11 +185,7 @@ pub(in super::super) fn emit_pending_paragraph_media(
     }
 
     for primitive in para.pending_media.drain(..) {
-        if let Some(table) = table_stack.last_mut() {
-            table.push_pending_primitive(primitive);
-        } else {
-            primitives.emit(primitive);
-        }
+        table_stack.emit(primitive, primitives);
     }
 }
 
@@ -215,8 +193,7 @@ pub(in super::super) fn emit_pending_paragraph_media(
 pub(in super::super) fn emit_paragraph(
     para: &ParagraphContext,
     styles: &HashMap<String, ResolvedStyle>,
-    numbering: &HashMap<(String, u8), NumberingLevel>,
-    table_stack: &mut [ActiveTableState],
+    table_stack: &mut TableStack,
     primitives: &mut impl PrimitiveSink,
     source_order: &mut u64,
     current_page: &mut u32,
@@ -226,7 +203,7 @@ pub(in super::super) fn emit_paragraph(
     warning_dedup_keys: &mut HashSet<String>,
     scoped_issue_summaries: &mut BTreeMap<String, ScopedIssueSummary>,
 ) {
-    if para.runs.is_empty() {
+    if !para.has_text() {
         return;
     }
 
@@ -237,42 +214,29 @@ pub(in super::super) fn emit_paragraph(
         *current_page,
     );
 
-    let indent = para.indent_level as f32 * 0.05;
-
-    let full_text: String = para.runs.iter().map(|r| r.text.as_str()).collect();
-
-    if full_text.is_empty() {
-        return;
-    }
+    let text: String = para.runs.iter().map(|run| run.text.as_str()).collect();
+    // A tab or a break at either end only positions the text.
+    let text = text.trim_matches(['\t', '\n']);
 
     // Estimate text width from character count (rough: ~0.006 per char).
     let char_width_estimate = 0.006_f32;
-    let est_text_width = (full_text.chars().count() as f32 * char_width_estimate).min(0.95);
+    let est_text_width = (text.chars().count() as f32 * char_width_estimate).min(0.95);
     let margin = 0.025;
 
     let x = match para.alignment {
         ParagraphAlignment::Center => ((1.0 - est_text_width) / 2.0).max(margin),
         ParagraphAlignment::Right => (1.0 - est_text_width - margin).max(margin),
-        _ => indent + margin, // Left / Both
+        ParagraphAlignment::Left | ParagraphAlignment::Both => margin,
     };
 
-    let mut warning_ctx = DocxWarningContext {
-        warnings,
-        current_page: *current_page,
-        scoped_issue_summaries,
-        warning_dedup_keys,
+    let Some(rep_run) = para
+        .runs
+        .iter()
+        .find(|run| !run.text.trim().is_empty())
+        .or(para.runs.first())
+    else {
+        return;
     };
-    warn_unresolved_docx_numbering(
-        para,
-        numbering,
-        WarningScopeRef {
-            key: &warning_scope_key,
-            location: &warning_scope,
-        },
-        &mut warning_ctx,
-    );
-
-    let rep_run = &para.runs[0];
     let bbox = BoundingBox::new(x, *y_position, 1.0 - x - 0.05, 0.015);
 
     let text_direction = if para.is_bidi {
@@ -291,7 +255,7 @@ pub(in super::super) fn emit_paragraph(
 
     let mut prim = Primitive::reconstructed(
         PrimitiveKind::Text {
-            content: full_text.clone(),
+            content: text.to_string(),
             font_size: rep_run.font_size,
             font_name: rep_run.font_name.clone(),
             is_bold: rep_run.is_bold,
@@ -351,26 +315,23 @@ pub(in super::super) fn emit_paragraph(
         push_hint_once(&mut prim, SemanticHint::from_format(HintKind::Sidebar));
     }
 
-    let paragraph_hints = {
+    let role = {
         let mut warning_ctx = DocxWarningContext {
             warnings,
             current_page: *current_page,
             scoped_issue_summaries,
             warning_dedup_keys,
         };
-        resolve_docx_paragraph_container_hints(
+        resolve_docx_paragraph_role(
             para,
             styles,
-            numbering,
             &warning_scope_key,
             &warning_scope,
             &mut warning_ctx,
             true,
         )
     };
-    for hint in paragraph_hints {
-        push_hint_once(&mut prim, hint);
-    }
+    push_hint_once(&mut prim, role);
 
     for note_ref in &para.footnote_refs {
         push_hint_once(
@@ -385,18 +346,29 @@ pub(in super::super) fn emit_paragraph(
         push_hint_once(&mut prim, SemanticHint::from_format(HintKind::Sidebar));
     }
 
-    for run in &para.runs {
-        if let Some(ref url) = run.hyperlink_url {
-            push_hint_once(
-                &mut prim,
-                SemanticHint::from_format(HintKind::Link { url: url.clone() }),
-            );
-        }
+    for link in paragraph_links(&para.runs, text) {
+        push_hint_once(&mut prim, SemanticHint::from_format(link));
     }
 
-    if let Some(table) = table_stack.last_mut() {
-        table.push_pending_primitive(prim);
-    } else {
-        primitives.emit(prim);
+    table_stack.emit(prim, primitives);
+}
+
+/// One link per group of runs under the same hyperlink.
+fn paragraph_links(runs: &[RunContext], text: &str) -> Vec<HintKind> {
+    let mut links: Vec<HintKind> = Vec::new();
+    for group in runs.chunk_by(|a, b| a.hyperlink_url == b.hyperlink_url) {
+        let Some(url) = &group[0].hyperlink_url else {
+            continue;
+        };
+        let words: String = group.iter().map(|run| run.text.as_str()).collect();
+        let words = words.trim();
+        if words.is_empty() {
+            continue;
+        }
+        links.push(HintKind::Link {
+            url: url.clone(),
+            text: (words != text.trim()).then(|| words.to_string()),
+        });
     }
+    links
 }

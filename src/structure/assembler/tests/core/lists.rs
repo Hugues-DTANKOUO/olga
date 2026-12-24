@@ -12,6 +12,7 @@ fn list_from_item_hints() {
                     depth: 0,
                     ordered: false,
                     list_group: None,
+                    number: None,
                 },
             ),
             hinted(
@@ -20,6 +21,7 @@ fn list_from_item_hints() {
                     depth: 0,
                     ordered: false,
                     list_group: None,
+                    number: None,
                 },
             ),
             hinted(
@@ -28,6 +30,7 @@ fn list_from_item_hints() {
                     depth: 0,
                     ordered: false,
                     list_group: None,
+                    number: None,
                 },
             ),
         ],
@@ -58,6 +61,7 @@ fn ordered_list() {
                 depth: 0,
                 ordered: true,
                 list_group: None,
+                number: None,
             },
         )],
     );
@@ -92,6 +96,7 @@ fn distinct_list_groups_emit_separate_list_nodes() {
                     depth: 0,
                     ordered: false,
                     list_group: Some(0),
+                    number: None,
                 },
             ),
             hinted(
@@ -100,6 +105,7 @@ fn distinct_list_groups_emit_separate_list_nodes() {
                     depth: 0,
                     ordered: false,
                     list_group: Some(0),
+                    number: None,
                 },
             ),
             hinted(
@@ -108,6 +114,7 @@ fn distinct_list_groups_emit_separate_list_nodes() {
                     depth: 0,
                     ordered: false,
                     list_group: Some(1),
+                    number: None,
                 },
             ),
             hinted(
@@ -116,6 +123,7 @@ fn distinct_list_groups_emit_separate_list_nodes() {
                     depth: 0,
                     ordered: false,
                     list_group: Some(1),
+                    number: None,
                 },
             ),
         ],
@@ -161,6 +169,7 @@ fn ordered_to_unordered_transition_splits_list() {
                     depth: 0,
                     ordered: true,
                     list_group: Some(0),
+                    number: None,
                 },
             ),
             hinted(
@@ -169,6 +178,7 @@ fn ordered_to_unordered_transition_splits_list() {
                     depth: 0,
                     ordered: true,
                     list_group: Some(0),
+                    number: None,
                 },
             ),
             hinted(
@@ -177,6 +187,7 @@ fn ordered_to_unordered_transition_splits_list() {
                     depth: 0,
                     ordered: false,
                     list_group: Some(1),
+                    number: None,
                 },
             ),
             hinted(
@@ -185,6 +196,7 @@ fn ordered_to_unordered_transition_splits_list() {
                     depth: 0,
                     ordered: false,
                     list_group: Some(1),
+                    number: None,
                 },
             ),
         ],
@@ -225,6 +237,7 @@ fn same_group_items_stay_merged_even_across_depth_change() {
                     depth: 0,
                     ordered: false,
                     list_group: Some(0),
+                    number: None,
                 },
             ),
             hinted(
@@ -233,6 +246,7 @@ fn same_group_items_stay_merged_even_across_depth_change() {
                     depth: 1,
                     ordered: false,
                     list_group: Some(0),
+                    number: None,
                 },
             ),
             hinted(
@@ -241,6 +255,7 @@ fn same_group_items_stay_merged_even_across_depth_change() {
                     depth: 0,
                     ordered: false,
                     list_group: Some(0),
+                    number: None,
                 },
             ),
         ],
@@ -278,6 +293,7 @@ fn none_list_group_preserves_legacy_merge() {
                     depth: 0,
                     ordered: false,
                     list_group: None,
+                    number: None,
                 },
             ),
             hinted(
@@ -286,6 +302,7 @@ fn none_list_group_preserves_legacy_merge() {
                     depth: 0,
                     ordered: false,
                     list_group: None,
+                    number: None,
                 },
             ),
             hinted(
@@ -294,6 +311,7 @@ fn none_list_group_preserves_legacy_merge() {
                     depth: 0,
                     ordered: false,
                     list_group: None,
+                    number: None,
                 },
             ),
         ],
@@ -323,6 +341,7 @@ fn list_confidence_tracks_minimum() {
                     depth: 0,
                     ordered: false,
                     list_group: None,
+                    number: None,
                 },
                 0.95,
             ),
@@ -332,6 +351,7 @@ fn list_confidence_tracks_minimum() {
                     depth: 0,
                     ordered: false,
                     list_group: None,
+                    number: None,
                 },
                 0.6,
             ),

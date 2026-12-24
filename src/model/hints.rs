@@ -92,10 +92,15 @@ pub enum HintKind {
     /// The optional `list_group` assigns items to the same parent list.
     /// Consecutive items with the same group ID belong to the same `List`
     /// node. The assembler uses this to know when to open/close lists.
+    ///
+    /// `number` is the item's number when the source fixes it (a list that
+    /// starts at 5, or resumes after an interruption). Without it, items are
+    /// counted from 1 within their list.
     ListItem {
         depth: u8,
         ordered: bool,
         list_group: Option<u32>,
+        number: Option<i32>,
     },
     /// A cell in a table.
     TableCell {
@@ -126,6 +131,13 @@ pub enum HintKind {
     /// Marks content extracted from a nested table that had to be flattened out
     /// of a parent table cell in the Primitive layer.
     FlattenedFromTableCell { row: u32, col: u32, depth: u32 },
+    /// The table a `TableCell` / `TableHeader` on the same primitive belongs to.
+    ///
+    /// Ids are unique within a document. Cells with different ids never share
+    /// a grid, whatever their coordinates and order: two tables may follow
+    /// each other, sit side by side, or nest. Heuristic detectors, which only
+    /// see one table at a time, leave it out.
+    InTable { id: u32 },
     /// A header cell in a table.
     ///
     /// `rowspan` / `colspan` are 1-based ; they reflect the geometric
@@ -135,6 +147,7 @@ pub enum HintKind {
     /// columns), the origin cell carries the full span so downstream
     /// consumers can reconstruct the header layout faithfully.
     TableHeader {
+        row: u32,
         col: u32,
         rowspan: u32,
         colspan: u32,
@@ -156,7 +169,15 @@ pub enum HintKind {
 
     // -- Inline --
     /// A hyperlink.
-    Link { url: String },
+    ///
+    /// `text` is the part of the primitive's text that carries the link, as
+    /// it appears there; `None` when the whole primitive does. A paragraph
+    /// with several links has one hint for each, in order.
+    Link {
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+    },
     /// Expanded text carried by a source format (for example tagged PDF `/E`).
     ExpandedText { text: String },
     /// Emphasis (italic) — informational, also in PrimitiveKind::Text.is_italic.
@@ -182,6 +203,7 @@ impl fmt::Display for HintKind {
                 depth,
                 ordered,
                 list_group,
+                ..
             } => {
                 write!(
                     f,
@@ -201,15 +223,17 @@ impl fmt::Display for HintKind {
             Self::FlattenedFromTableCell { row, col, depth } => {
                 write!(f, "FlatTd({},{},d={})", row, col, depth)
             }
+            Self::InTable { id } => write!(f, "Tbl({id})"),
             Self::TableHeader {
+                row,
                 col,
                 rowspan,
                 colspan,
             } => {
                 if *rowspan == 1 && *colspan == 1 {
-                    write!(f, "Th({})", col)
+                    write!(f, "Th({},{})", row, col)
                 } else {
-                    write!(f, "Th({},r={},c={})", col, rowspan, colspan)
+                    write!(f, "Th({},{},r={},c={})", row, col, rowspan, colspan)
                 }
             }
             Self::BlockQuote => write!(f, "BQ"),
@@ -218,7 +242,11 @@ impl fmt::Display for HintKind {
             Self::PageFooter => write!(f, "PgFtr"),
             Self::Footnote { id } => write!(f, "Fn({})", id),
             Self::Sidebar => write!(f, "Side"),
-            Self::Link { url } => write!(f, "Link({})", url),
+            Self::Link { url, text: None } => write!(f, "Link({url})"),
+            Self::Link {
+                url,
+                text: Some(text),
+            } => write!(f, "Link({text:?} -> {url})"),
             Self::ExpandedText { text } => write!(f, "Expand({})", text),
             Self::Emphasis => write!(f, "Em"),
             Self::Strong => write!(f, "Strong"),

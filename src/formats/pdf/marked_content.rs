@@ -19,7 +19,7 @@ pub(super) fn marked_content_context_for_tag(tag: &str) -> MarkedContentContext 
 }
 
 pub(super) fn build_marked_content_context(
-    doc: &mut PdfDocument,
+    doc: &PdfDocument,
     tag: &str,
     properties: &Object,
     resources: &Object,

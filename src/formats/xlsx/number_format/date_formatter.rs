@@ -38,12 +38,13 @@
 //! date is shifted by one day relative to a clean Gregorian calendar.
 //! The JDN formula is therefore split into three ranges:
 //!
-//! * `serial < 60`  → `JDN = 2415020 + serial` (Jan 1 1900 through Feb 28 1900).
-//! * `serial == 60` → fake date `(1900, 2, 29)`; weekday computed from
-//!   the "real" JDN of that integer offset (which lands on Mar 1 1900,
-//!   a Thursday) so the rendered weekday stays monotonic with
-//!   surrounding dates.
+//! * `serial < 60`  → `JDN = 2415020 + serial` (Jan 1 1900 through Feb 28
+//!   1900); serial `0`, what a bare time of day carries, is `1900-01-00`.
+//! * `serial == 60` → fake date `(1900, 2, 29)`.
 //! * `serial > 60`  → `JDN = 2415019 + serial` (one-day correction).
+//!
+//! Weekdays run on without a gap over the fake day, so Excel's are one day
+//! behind the calendar before it: serial 1 is a Sunday.
 //!
 //! The 1904 epoch has no such bug: `JDN = 2416481 + serial`.
 //!
@@ -55,14 +56,22 @@
 //! boundaries — e.g. `ss.000` on a value that rounds to `60.000`
 //! increments the minute rather than emitting `60.000` in-place.
 //!
-//! # Out of scope for this pass (#41)
+//! # Not rendered
 //!
-//! Locale-sensitive month / weekday names (beyond English), era markers
-//! (`g`, `gg`, `ggg`), and Era-based year counts (`ee`, `yy/e`). The
-//! scaffold renders English names and raises no warnings; locale-aware
-//! name tables land with #45's locale pipeline.
+//! Month and weekday names are English whatever the locale of the code, and
+//! era markers (`g`, `e`) are literals.
 
 use super::contract::{FormatWarning, FormatWarningKind};
+use super::section::elapsed_marker;
+
+/// First serial past 9999-12-31, the last date Excel can display.
+const SERIAL_END_1900: i64 = 2_958_466;
+/// The same day counted from 1904-01-01.
+const SERIAL_END_1904: i64 = SERIAL_END_1900 - 1_462;
+
+/// A double holds no more than about six decimals of a second next to a
+/// present-day date.
+const MAX_FRACTION_DIGITS: usize = 6;
 
 // ---------------------------------------------------------------------------
 // Public API
@@ -77,8 +86,9 @@ use super::contract::{FormatWarning, FormatWarningKind};
 ///   Excel default), `false` for the 1900 epoch (Windows Excel
 ///   default, with Lotus leap-year bug).
 ///
-/// Returns `Err` only when the body fails to tokenise (unterminated
-/// quote / bracket / trailing backslash).
+/// Returns `Err` when the body fails to tokenise (unterminated quote /
+/// bracket / trailing backslash) or when the serial is not a date Excel can
+/// display.
 pub(super) fn format_date_body(
     value: f64,
     body: &str,
@@ -102,7 +112,8 @@ pub(super) fn format_date_body(
 /// the largest-unit marker consumes the serial as a total count of
 /// that unit.
 ///
-/// Returns `Err` only when the body fails to tokenise.
+/// Returns `Err` when the body fails to tokenise or the serial is out of
+/// Excel's range.
 pub(super) fn format_elapsed_body(value: f64, body: &str) -> Result<String, FormatWarning> {
     let raw = tokenize(body)?;
     let tokens = resolve_tokens(&raw);
@@ -146,7 +157,7 @@ enum RawToken {
     H(usize),
     /// Run of `s` characters (1..=2).
     S(usize),
-    /// `[h]` / `[hh]` elapsed marker (digit count for minimum pad).
+    /// `[h]` / `[hh]` elapsed marker; the count is the minimum width.
     ElapsedH(usize),
     /// `[m]` / `[mm]` elapsed marker.
     ElapsedM(usize),
@@ -264,19 +275,11 @@ fn tokenize(body: &str) -> Result<Vec<RawToken>, FormatWarning> {
                     ));
                 }
                 let inside: String = chars[start..j].iter().collect();
-                let lower = inside.to_ascii_lowercase();
-                match lower.as_str() {
-                    "h" => out.push(RawToken::ElapsedH(1)),
-                    "hh" => out.push(RawToken::ElapsedH(2)),
-                    "m" => out.push(RawToken::ElapsedM(1)),
-                    "mm" => out.push(RawToken::ElapsedM(2)),
-                    "s" => out.push(RawToken::ElapsedS(1)),
-                    "ss" => out.push(RawToken::ElapsedS(2)),
-                    _ => {
-                        // Unknown bracket — treat as literal so quirky
-                        // formats don't blow up the stream.
-                        push_literal(&mut out, &format!("[{}]", inside));
-                    }
+                match elapsed_marker(&inside) {
+                    Some(('h', width)) => out.push(RawToken::ElapsedH(width)),
+                    Some(('m', width)) => out.push(RawToken::ElapsedM(width)),
+                    Some((_, width)) => out.push(RawToken::ElapsedS(width)),
+                    None => {}
                 }
                 i = j + 1;
             }
@@ -322,7 +325,7 @@ fn tokenize(body: &str) -> Result<Vec<RawToken>, FormatWarning> {
                         Some(RawToken::S(_)) | Some(RawToken::ElapsedS(_))
                     )
                 {
-                    out.push(RawToken::FracSec(zeros));
+                    out.push(RawToken::FracSec(zeros.min(MAX_FRACTION_DIGITS)));
                     i = j;
                 } else {
                     push_literal_char(&mut out, '.');
@@ -467,11 +470,52 @@ fn m_is_minute(raw: &[RawToken], idx: usize) -> bool {
     false
 }
 
-fn find_frac_digits(tokens: &[Token]) -> Option<usize> {
-    tokens.iter().find_map(|t| match t {
-        Token::FracSecond(n) => Some(*n),
-        _ => None,
-    })
+fn find_frac_digits(tokens: &[Token]) -> usize {
+    tokens
+        .iter()
+        .find_map(|t| match t {
+            Token::FracSecond(n) => Some(*n),
+            _ => None,
+        })
+        .unwrap_or(0)
+}
+
+/// A serial as whole seconds plus the decimals of the last one, rounded to
+/// `frac_digits` so that `59.9996` at three digits becomes the next minute
+/// rather than `60.000`.
+struct Seconds {
+    whole: i64,
+    fraction: String,
+}
+
+impl Seconds {
+    fn from_serial(
+        serial: f64,
+        serial_end: i64,
+        frac_digits: usize,
+    ) -> Result<Self, FormatWarning> {
+        let scale = 10i64.pow(frac_digits.min(MAX_FRACTION_DIGITS) as u32);
+        let units = (serial * 86_400.0 * scale as f64).round();
+        let end = (serial_end * 86_400 * scale) as f64;
+        if !(0.0..end).contains(&units) {
+            return Err(FormatWarning::new(
+                FormatWarningKind::UnhandledNumberFormat,
+                "",
+                serial.to_string(),
+                "serial is outside the dates Excel can display",
+            ));
+        }
+        let units = units as i64;
+        let fraction = if frac_digits == 0 {
+            String::new()
+        } else {
+            format!("{:0frac_digits$}", units % scale)
+        };
+        Ok(Self {
+            whole: units / scale,
+            fraction,
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -485,7 +529,7 @@ struct DateContext {
     hour: u32,
     minute: u32,
     second: u32,
-    frac_second: f64,
+    frac_second: String,
     /// 0 = Sunday, 1 = Monday, ..., 6 = Saturday.
     weekday: u32,
 }
@@ -494,34 +538,17 @@ impl DateContext {
     fn from_serial(
         serial: f64,
         date_1904: bool,
-        frac_digits: Option<usize>,
+        frac_digits: usize,
     ) -> Result<Self, FormatWarning> {
-        if !serial.is_finite() {
-            return Err(FormatWarning::new(
-                FormatWarningKind::MalformedFormatCode,
-                "",
-                serial.to_string(),
-                "non-finite date serial",
-            ));
-        }
-
-        // Round to the precision of the first FracSecond token (or to
-        // the whole second otherwise). This keeps rollover consistent
-        // at minute / hour / day boundaries: a value that rounds up to
-        // 60.000 seconds increments the minute rather than emitting
-        // "60.000" in-place.
-        let total_seconds_f = serial * 86400.0;
-        let scale = match frac_digits {
-            None => 1.0,
-            Some(d) => 10f64.powi(d as i32),
+        let serial_end = if date_1904 {
+            SERIAL_END_1904
+        } else {
+            SERIAL_END_1900
         };
-        let rounded = (total_seconds_f * scale).round() / scale;
+        let seconds = Seconds::from_serial(serial, serial_end, frac_digits)?;
 
-        let int_seconds = rounded.floor() as i64;
-        let frac_second = (rounded - int_seconds as f64).max(0.0);
-
-        let days = int_seconds.div_euclid(86400);
-        let sod = int_seconds.rem_euclid(86400);
+        let days = seconds.whole / 86400;
+        let sod = seconds.whole % 86400;
         let hour = (sod / 3600) as u32;
         let minute = ((sod % 3600) / 60) as u32;
         let second = (sod % 60) as u32;
@@ -530,22 +557,14 @@ impl DateContext {
             let jdn = 2_416_481 + days;
             let (y, m, d) = jdn_to_ymd(jdn);
             (y, m, d, weekday_from_jdn(jdn))
-        } else if days == 60 {
-            // Lotus leap-year bug: Excel 1900 displays serial 60 as
-            // 1900-02-29. The linear JDN of 2415020 + 60 = 2415080
-            // points at the real-world Mar 1 1900 (Thursday) — we use
-            // that weekday so rendering stays monotonic across the
-            // bug boundary even though the "day" we print is fake.
-            (1900, 2, 29, weekday_from_jdn(2_415_080))
-        } else if days < 60 {
-            let jdn = 2_415_020 + days;
-            let (y, m, d) = jdn_to_ymd(jdn);
-            (y, m, d, weekday_from_jdn(jdn))
         } else {
-            // Correct the linear offset by one to undo the fake Feb 29.
-            let jdn = 2_415_019 + days;
-            let (y, m, d) = jdn_to_ymd(jdn);
-            (y, m, d, weekday_from_jdn(jdn))
+            let (y, m, d) = match days {
+                0 => (1900, 1, 0),
+                60 => (1900, 2, 29),
+                1..60 => jdn_to_ymd(2_415_020 + days),
+                _ => jdn_to_ymd(2_415_019 + days),
+            };
+            (y, m, d, weekday_from_jdn(2_415_019 + days))
         };
 
         Ok(DateContext {
@@ -555,7 +574,7 @@ impl DateContext {
             hour,
             minute,
             second,
-            frac_second,
+            frac_second: seconds.fraction,
             weekday,
         })
     }
@@ -571,34 +590,16 @@ struct ElapsedContext {
     total_seconds: i64,
     minute_of_hour: i64,
     second_of_minute: i64,
-    frac_second: f64,
+    frac_second: String,
     /// Echoed for AM/PM tokens that a user might (rarely) wedge into
     /// an elapsed format — behaves as hour-of-day on the last day.
     hour_of_day: u32,
 }
 
 impl ElapsedContext {
-    fn from_serial(serial: f64, frac_digits: Option<usize>) -> Result<Self, FormatWarning> {
-        if !serial.is_finite() {
-            return Err(FormatWarning::new(
-                FormatWarningKind::MalformedFormatCode,
-                "",
-                serial.to_string(),
-                "non-finite elapsed serial",
-            ));
-        }
-
-        let total_seconds_f = serial * 86400.0;
-        let scale = match frac_digits {
-            None => 1.0,
-            Some(d) => 10f64.powi(d as i32),
-        };
-        let rounded = (total_seconds_f * scale).round() / scale;
-
-        let int_seconds = rounded.floor() as i64;
-        let frac_second = (rounded - int_seconds as f64).max(0.0);
-
-        let total_seconds = int_seconds;
+    fn from_serial(serial: f64, frac_digits: usize) -> Result<Self, FormatWarning> {
+        let seconds = Seconds::from_serial(serial, SERIAL_END_1900, frac_digits)?;
+        let total_seconds = seconds.whole;
         let total_minutes = total_seconds.div_euclid(60);
         let total_hours = total_seconds.div_euclid(3600);
         let minute_of_hour = (total_seconds.div_euclid(60)).rem_euclid(60);
@@ -611,7 +612,7 @@ impl ElapsedContext {
             total_seconds,
             minute_of_hour,
             second_of_minute,
-            frac_second,
+            frac_second: seconds.fraction,
             hour_of_day,
         })
     }
@@ -733,7 +734,7 @@ fn emit_date_token(tok: &Token, ctx: &DateContext, has_am_pm: bool, out: &mut St
                 out.push_str(&format!("{:02}", ctx.second));
             }
         }
-        Token::FracSecond(n) => emit_frac_second(ctx.frac_second, *n, out),
+        Token::FracSecond(n) => emit_frac_second(&ctx.frac_second, *n, out),
         Token::AmPm(style) => out.push_str(am_pm_text(style, ctx.hour < 12)),
         // Elapsed tokens accidentally in date context — render
         // defensively as if they were their non-bracketed counterpart.
@@ -780,7 +781,7 @@ fn emit_elapsed_token(tok: &Token, ctx: &ElapsedContext, out: &mut String) {
                 out.push_str(&format!("{:02}", ctx.second_of_minute));
             }
         }
-        Token::FracSecond(n) => emit_frac_second(ctx.frac_second, *n, out),
+        Token::FracSecond(n) => emit_frac_second(&ctx.frac_second, *n, out),
         Token::AmPm(style) => out.push_str(am_pm_text(style, ctx.hour_of_day < 12)),
         Token::Literal(s) => out.push_str(s),
         Token::Pad => out.push(' '),
@@ -844,14 +845,9 @@ fn am_pm_text(style: &AmPmStyle, is_am: bool) -> &'static str {
     }
 }
 
-fn emit_frac_second(frac_second: f64, digits: usize, out: &mut String) {
+fn emit_frac_second(fraction: &str, digits: usize, out: &mut String) {
     out.push('.');
-    let scale = 10f64.powi(digits as i32);
-    // The context rounding already matches this precision, so a
-    // simple round-to-int is sufficient and keeps us from depending
-    // on format!'s half-to-even rule.
-    let scaled = (frac_second * scale).round() as i64;
-    out.push_str(&format!("{:0width$}", scaled, width = digits));
+    out.extend(fraction.chars().chain(std::iter::repeat('0')).take(digits));
 }
 
 fn emit_elapsed_number(value: i64, min_width: usize, out: &mut String) {
@@ -908,6 +904,46 @@ mod tests {
     #[test]
     fn serial_sixty_one_is_march_first_after_bug() {
         assert_eq!(fmt("yyyy-mm-dd", 61.0), "1900-03-01");
+    }
+
+    #[test]
+    fn early_serials_carry_excels_weekdays() {
+        let cases: &[(f64, &str)] = &[
+            (0.0, "Sat 1900-01-00"),
+            (1.0, "Sun 1900-01-01"),
+            (59.0, "Tue 1900-02-28"),
+            (60.0, "Wed 1900-02-29"),
+            (61.0, "Thu 1900-03-01"),
+        ];
+        for &(serial, expected) in cases {
+            assert_eq!(fmt("ddd yyyy-mm-dd", serial), expected);
+        }
+        assert_eq!(fmt1904("ddd yyyy-mm-dd", 0.0), "Fri 1904-01-01");
+    }
+
+    #[test]
+    fn serials_past_the_year_9999_are_refused() {
+        assert_eq!(fmt("yyyy-mm-dd", 2_958_465.0), "9999-12-31");
+        assert_eq!(fmt1904("yyyy-mm-dd", 2_957_003.0), "9999-12-31");
+        assert_eq!(fmt_elapsed("[h]:mm", 2_958_465.5), "71003172:00");
+        for result in [
+            format_date_body(2_958_466.0, "yyyy-mm-dd", false),
+            format_date_body(2_957_004.0, "yyyy-mm-dd", true),
+            // Rounds up to the next day.
+            format_date_body(2_958_465.999_999_9, "h:mm", false),
+            format_date_body(1e300, "yyyy", false),
+            format_elapsed_body(1e300, "[h]"),
+        ] {
+            let kind = result.unwrap_err().kind;
+            assert_eq!(kind, FormatWarningKind::UnhandledNumberFormat);
+        }
+    }
+
+    #[test]
+    fn long_runs_of_second_decimals_stop_at_what_a_double_holds() {
+        let serial = 12.345 / 86400.0;
+        let body = format!("ss.{}", "0".repeat(200));
+        assert_eq!(fmt(&body, serial), "12.345000");
     }
 
     #[test]
@@ -1181,8 +1217,8 @@ mod tests {
     }
 
     #[test]
-    fn non_finite_serial_returns_malformed() {
+    fn non_finite_serial_is_not_a_date() {
         let err = format_date_body(f64::NAN, "yyyy-mm-dd", false).unwrap_err();
-        assert_eq!(err.kind, FormatWarningKind::MalformedFormatCode);
+        assert_eq!(err.kind, FormatWarningKind::UnhandledNumberFormat);
     }
 }

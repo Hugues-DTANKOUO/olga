@@ -34,6 +34,9 @@ impl Point {
 
 /// Axis-aligned bounding box in normalized page coordinates.
 ///
+/// Multiply by the page's `effective_width` / `effective_height` to get
+/// points.
+///
 /// - `x`, `y`: top-left corner (0.0–1.0)
 /// - `width`, `height`: extent (0.0–1.0)
 ///
@@ -232,42 +235,67 @@ impl RawBox {
 /// Page dimensions and transformation metadata.
 ///
 /// Used to normalize raw coordinates (from PDFs, etc.) into the 0.0–1.0 range.
-/// The "effective" dimensions account for rotation.
+/// Raw coordinates and the two boxes are in the format's own units; the
+/// "effective" dimensions are the size of the page as displayed, in points:
+/// cropped, rotated and scaled by [`user_unit`](Self::user_unit).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct PageDimensions {
     /// Physical page rectangle (PDF MediaBox or equivalent).
     pub media_box: RawBox,
     /// Visible page rectangle (PDF CropBox, defaults to media_box).
     pub crop_box: RawBox,
-    /// Page rotation in degrees (0, 90, 180, 270). Must be a multiple of 90.
+    /// Clockwise rotation applied when the page is displayed (0, 90, 180, 270).
     pub rotation: u16,
-    /// Effective width after rotation is applied.
+    /// Points per raw unit (PDF `/UserUnit`, 1.0 almost everywhere).
+    #[serde(default = "one_point")]
+    pub user_unit: f32,
+    /// Displayed width in points.
     pub effective_width: f32,
-    /// Effective height after rotation is applied.
+    /// Displayed height in points.
     pub effective_height: f32,
+}
+
+fn one_point() -> f32 {
+    1.0
 }
 
 impl PageDimensions {
     /// Create PageDimensions from a media box, optional crop box, and rotation.
     ///
     /// If `crop_box` is `None`, it defaults to `media_box`.
-    /// Rotation must be 0, 90, 180, or 270.
+    /// A rotation other than 0, 90, 180, or 270 counts as 0.
     pub fn new(media_box: RawBox, crop_box: Option<RawBox>, rotation: u16) -> Self {
         let rotation = match rotation {
             0 | 90 | 180 | 270 => rotation,
-            _ => 0, // Invalid rotation — default to 0, log warning in caller
+            _ => 0,
         };
-        let effective_box = crop_box.unwrap_or(media_box);
+        let crop_box = crop_box.unwrap_or(media_box);
         let (effective_width, effective_height) = match rotation {
-            90 | 270 => (effective_box.height, effective_box.width),
-            _ => (effective_box.width, effective_box.height),
+            90 | 270 => (crop_box.height, crop_box.width),
+            _ => (crop_box.width, crop_box.height),
         };
         Self {
             media_box,
-            crop_box: crop_box.unwrap_or(media_box),
+            crop_box,
             rotation,
+            user_unit: 1.0,
             effective_width,
             effective_height,
+        }
+    }
+
+    /// Set the size of one raw unit in points. Values that are not a positive
+    /// number leave the page unscaled.
+    pub fn with_user_unit(self, user_unit: f32) -> Self {
+        if !(user_unit.is_finite() && user_unit > 0.0) {
+            return self;
+        }
+        let rescale = user_unit / self.user_unit;
+        Self {
+            user_unit,
+            effective_width: self.effective_width * rescale,
+            effective_height: self.effective_height * rescale,
+            ..self
         }
     }
 
@@ -277,14 +305,15 @@ impl PageDimensions {
     /// The `flip_y` parameter controls whether Y-axis inversion is applied
     /// (true for PDF, false for formats where Y=0 is already at top).
     pub fn normalize_point(&self, raw_x: f32, raw_y: f32, flip_y: bool) -> Point {
-        let (rx, ry) = self.apply_rotation(raw_x, raw_y, flip_y);
+        let (x, y) = self.displayed_point(raw_x, raw_y, flip_y);
         Point::new(
-            (rx / self.effective_width).clamp(0.0, 1.0),
-            (ry / self.effective_height).clamp(0.0, 1.0),
+            (x * self.user_unit / self.effective_width).clamp(0.0, 1.0),
+            (y * self.user_unit / self.effective_height).clamp(0.0, 1.0),
         )
     }
 
-    /// Normalize a raw bounding box to 0.0–1.0.
+    /// Normalize a raw bounding box to 0.0–1.0, keeping only the part that
+    /// lies on the displayed page.
     ///
     /// `flip_y`: true for PDF (Y=0 at bottom), false otherwise.
     pub fn normalize_bbox(
@@ -295,42 +324,33 @@ impl PageDimensions {
         raw_height: f32,
         flip_y: bool,
     ) -> BoundingBox {
-        let (top_left_x, top_left_y) = if flip_y {
-            self.apply_rotation(raw_x, raw_y + raw_height, flip_y)
-        } else {
-            self.apply_rotation(raw_x, raw_y, flip_y)
-        };
-
-        let (norm_w, norm_h) = match self.rotation {
-            90 | 270 => (raw_height, raw_width),
-            _ => (raw_width, raw_height),
-        };
-
+        let a = self.normalize_point(raw_x, raw_y, flip_y);
+        let b = self.normalize_point(raw_x + raw_width, raw_y + raw_height, flip_y);
         BoundingBox::new(
-            (top_left_x / self.effective_width).clamp(0.0, 1.0),
-            (top_left_y / self.effective_height).clamp(0.0, 1.0),
-            (norm_w / self.effective_width).clamp(0.0, 1.0),
-            (norm_h / self.effective_height).clamp(0.0, 1.0),
+            a.x.min(b.x),
+            a.y.min(b.y),
+            (a.x - b.x).abs(),
+            (a.y - b.y).abs(),
         )
     }
 
-    /// Apply rotation and optional Y-flip to raw coordinates.
-    fn apply_rotation(&self, raw_x: f32, raw_y: f32, flip_y: bool) -> (f32, f32) {
-        let cx = raw_x - self.crop_box.x;
-        let cy = raw_y - self.crop_box.y;
+    /// Normalize a raw length (a stroke width) against the displayed width.
+    pub fn normalize_length(&self, raw_length: f32) -> f32 {
+        raw_length * self.user_unit / self.effective_width.max(1.0)
+    }
 
-        let cy = if flip_y {
-            self.crop_box.height - cy
-        } else {
-            cy
-        };
+    /// Raw point to raw units from the top-left corner of the displayed page.
+    fn displayed_point(&self, raw_x: f32, raw_y: f32, flip_y: bool) -> (f32, f32) {
+        let RawBox { width, height, .. } = self.crop_box;
+        let x = raw_x - self.crop_box.x;
+        let y = raw_y - self.crop_box.y;
+        let y = if flip_y { height - y } else { y };
 
         match self.rotation {
-            0 => (cx, cy),
-            90 => (cy, self.crop_box.width - cx),
-            180 => (self.crop_box.width - cx, self.crop_box.height - cy),
-            270 => (self.crop_box.height - cy, cx),
-            _ => (cx, cy),
+            90 => (height - y, x),
+            180 => (width - x, height - y),
+            270 => (y, width - x),
+            _ => (x, y),
         }
     }
 }

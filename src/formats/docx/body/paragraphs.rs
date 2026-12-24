@@ -10,3 +10,4 @@ pub(super) use emit::{
     attach_docx_media_structural_hints, attach_link_hint, emit_paragraph,
     emit_pending_paragraph_media,
 };
+pub(super) use semantics::list_reference;

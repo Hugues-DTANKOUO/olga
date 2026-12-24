@@ -1,7 +1,7 @@
 use super::*;
 use crate::model::hints::SemanticHint;
 use crate::model::provenance::GeometrySpace;
-use crate::model::{BoundingBox, DocumentMetadata, HintKind, Primitive, PrimitiveKind};
+use crate::model::{BoundingBox, HintKind, Primitive, PrimitiveKind};
 
 fn text_prim(content: &str, page: u32, order: u64) -> Primitive {
     Primitive::reconstructed(
@@ -42,28 +42,13 @@ fn text_prim_with_hint(content: &str, page: u32, order: u64, hint: HintKind) -> 
     p
 }
 
-fn test_metadata(page_count: u32) -> DocumentMetadata {
-    use crate::model::{DocumentFormat, PaginationBasis, PaginationProvenance};
-    DocumentMetadata {
-        format: DocumentFormat::Docx,
-        page_count,
-        page_count_provenance: PaginationProvenance::observed(PaginationBasis::PhysicalPages),
-        page_dimensions: vec![],
-        encrypted: false,
-        text_extraction_allowed: true,
-        file_size: 1024,
-        title: None,
-    }
-}
-
 #[test]
 fn sequential_renders_paragraphs_in_order() {
     let prims = vec![
         text_prim("First paragraph.", 0, 0),
         text_prim("Second paragraph.", 0, 1),
     ];
-    let meta = test_metadata(1);
-    let result = render_text(&prims, &meta);
+    let result = render_text(&prims);
     let first_pos = result.find("First").unwrap();
     let second_pos = result.find("Second").unwrap();
     assert!(first_pos < second_pos);
@@ -77,8 +62,7 @@ fn markdown_renders_heading_with_hashes() {
         0,
         HintKind::Heading { level: 2 },
     )];
-    let meta = test_metadata(1);
-    let result = render_markdown(&prims, &meta);
+    let result = render_markdown(&prims);
     assert!(
         result.contains("## My Heading"),
         "expected '## My Heading', got: {}",
@@ -89,8 +73,7 @@ fn markdown_renders_heading_with_hashes() {
 #[test]
 fn markdown_renders_bold_text() {
     let prims = vec![text_prim_bold("Important", 0, 0)];
-    let meta = test_metadata(1);
-    let result = render_markdown(&prims, &meta);
+    let result = render_markdown(&prims);
     assert!(
         result.contains("**Important**"),
         "expected bold markers, got: {}",
@@ -146,8 +129,7 @@ fn markdown_renders_table_cells_as_gfm() {
             },
         ),
     ];
-    let meta = test_metadata(1);
-    let result = render_markdown(&prims, &meta);
+    let result = render_markdown(&prims);
     assert!(
         result.contains("| Name"),
         "expected GFM table, got: {}",
@@ -171,8 +153,7 @@ fn multipage_renders_page_separators() {
         text_prim("Page one content", 0, 0),
         text_prim("Page two content", 1, 0),
     ];
-    let meta = test_metadata(2);
-    let result = render_text(&prims, &meta);
+    let result = render_text(&prims);
     assert!(
         result.contains("--- page 2 ---"),
         "expected page separator, got: {}",
@@ -228,8 +209,7 @@ fn text_renders_table_as_ascii() {
             },
         ),
     ];
-    let meta = test_metadata(1);
-    let result = render_text(&prims, &meta);
+    let result = render_text(&prims);
     assert!(result.contains("Col A"), "got: {}", result);
     assert!(
         result.contains("---"),
@@ -249,6 +229,7 @@ fn list_items_get_prefixed() {
                 depth: 0,
                 ordered: false,
                 list_group: None,
+                number: None,
             },
         ),
         text_prim_with_hint(
@@ -259,11 +240,28 @@ fn list_items_get_prefixed() {
                 depth: 0,
                 ordered: false,
                 list_group: None,
+                number: None,
             },
         ),
     ];
-    let meta = test_metadata(1);
-    let result = render_markdown(&prims, &meta);
+    let result = render_markdown(&prims);
     assert!(result.contains("- First item"), "got: {}", result);
     assert!(result.contains("- Second item"), "got: {}", result);
+}
+
+#[test]
+fn links_are_set_on_their_own_words() {
+    let mut paragraph = text_prim("See the terms and the terms.", 0, 0);
+    for url in ["https://a.org", "https://b.org"] {
+        paragraph
+            .hints
+            .push(SemanticHint::from_format(HintKind::Link {
+                url: url.to_string(),
+                text: Some("the terms".to_string()),
+            }));
+    }
+    assert_eq!(
+        render_markdown(&[paragraph]).trim(),
+        "See [the terms](https://a.org) and [the terms](https://b.org)."
+    );
 }

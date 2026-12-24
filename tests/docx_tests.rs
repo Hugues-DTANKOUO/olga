@@ -10,6 +10,8 @@
 
 mod support;
 
+#[path = "docx/content.rs"]
+mod content;
 #[path = "docx/foundation.rs"]
 mod foundation;
 #[path = "docx/media.rs"]

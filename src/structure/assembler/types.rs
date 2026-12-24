@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::model::BoundingBox;
 use crate::model::provenance::StructureSource;
@@ -35,13 +35,27 @@ pub(super) struct TextAccumulator {
 
 #[derive(Debug)]
 pub(super) struct OpenTable {
+    /// Source identity of the table; `None` for heuristically detected ones.
+    pub(super) id: Option<u32>,
     pub(super) cells: BTreeMap<u32, BTreeMap<u32, CellAccumulator>>,
     pub(super) start_page: u32,
     pub(super) end_page: u32,
     pub(super) bbox: Option<BoundingBox>,
     pub(super) min_confidence: f32,
     pub(super) repeated_header_pages: Vec<u32>,
+    /// Rows left out because they repeat the header on a later page.
+    pub(super) skipped_rows: BTreeSet<u32>,
     pub(super) continuation_row_base: Option<u32>,
+}
+
+/// Position, span and role a hint gives to a cell.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CellSpec {
+    pub(super) row: u32,
+    pub(super) col: u32,
+    pub(super) rowspan: u32,
+    pub(super) colspan: u32,
+    pub(super) is_header: bool,
 }
 
 #[derive(Debug)]
@@ -74,10 +88,20 @@ pub(super) struct OpenList {
     pub(super) current_group: Option<u32>,
 }
 
+/// Place a hint gives to an item in its list.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ListItemSpec {
+    pub(super) depth: u8,
+    pub(super) ordered: bool,
+    pub(super) group: Option<u32>,
+    pub(super) number: Option<i32>,
+}
+
 #[derive(Debug)]
 pub(super) struct ListItemAcc {
     pub(super) text: String,
     pub(super) depth: u8,
+    pub(super) number: Option<i32>,
     pub(super) bbox: BoundingBox,
     pub(super) page: u32,
     pub(super) confidence: f32,
@@ -86,10 +110,6 @@ pub(super) struct ListItemAcc {
 
 #[derive(Debug)]
 pub(super) enum PrimaryRole<'a> {
-    SectionStart {
-        title: &'a Option<String>,
-    },
-    SectionEnd,
     Heading {
         level: u8,
         confidence: f32,
@@ -110,6 +130,7 @@ pub(super) enum PrimaryRole<'a> {
         ordered: bool,
         confidence: f32,
         list_group: Option<u32>,
+        number: Option<i32>,
     },
     PageHeader {
         confidence: f32,

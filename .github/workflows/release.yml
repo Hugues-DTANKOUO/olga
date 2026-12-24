@@ -27,7 +27,7 @@ env:
   RUST_BACKTRACE: short
   # Kept in lockstep with rust-version in Cargo.toml so every published
   # artefact is built on the same toolchain.
-  RUST_TOOLCHAIN: "1.91"
+  RUST_TOOLCHAIN: "1.92"
   # Force Node.js 24 for every JavaScript action, including transitive
   # ones still pinned to Node 20 by upstream. See ci.yml for context.
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
@@ -46,7 +46,7 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
         with:
           # Full history lets the ``Verify release is from main`` step check
           # merge-base against origin/main.
@@ -142,7 +142,7 @@ jobs:
             target: x86_64-pc-windows-msvc
             artifact_name: olga-windows-x86_64
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -214,7 +214,7 @@ jobs:
               "${{ matrix.artifact_name }}-$VERSION.zip.sha256"
 
       - name: Upload archive
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact_name }}
           path: dist/*
@@ -262,10 +262,10 @@ jobs:
             manylinux: ""
             zig: false
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -290,7 +290,7 @@ jobs:
           manylinux: ${{ matrix.manylinux }}
 
       - name: Upload wheel artefact
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact_name }}
           path: olgadoc/dist/*.whl
@@ -309,7 +309,7 @@ jobs:
       matrix:
         target: [x86_64, aarch64]
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Build wheel (maturin, musllinux_1_2)
         uses: PyO3/maturin-action@v1
@@ -323,7 +323,7 @@ jobs:
           args: --release --out dist
 
       - name: Upload wheel artefact
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: wheels-linux-${{ matrix.target }}-musl
           path: olgadoc/dist/*.whl
@@ -338,10 +338,10 @@ jobs:
     needs: validate
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -353,7 +353,7 @@ jobs:
           args: --out dist
 
       - name: Upload sdist
-        uses: actions/upload-artifact@v5
+        uses: actions/upload-artifact@v7
         with:
           name: sdist
           path: olgadoc/dist/*.tar.gz
@@ -373,10 +373,10 @@ jobs:
       - build-sdist
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Download every build artefact
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
 
@@ -404,7 +404,7 @@ jobs:
         run: echo "title=$(cat release-title.txt)" >> "$GITHUB_OUTPUT"
 
       - name: Create release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           name: ${{ steps.title.outputs.title }}
           body_path: release-notes.md
@@ -427,7 +427,7 @@ jobs:
     runs-on: ubuntu-latest
     if: ${{ !contains(needs.validate.outputs.version, '-') }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
@@ -479,7 +479,7 @@ jobs:
       id-token: write
     steps:
       - name: Download wheel + sdist artefacts
-        uses: actions/download-artifact@v5
+        uses: actions/download-artifact@v8
         with:
           path: dist
           pattern: "{wheels-*,sdist}"

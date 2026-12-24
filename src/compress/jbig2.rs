@@ -1,0 +1,223 @@
+//! JBIG2 encoder (ITU-T T.88) for one-bit images.
+//!
+//! Only the generic region is implemented: every pixel is predicted from its
+//! neighbours and coded exactly. The other tool of the format, symbol
+//! substitution, reuses one shape for all the letters that look alike. It
+//! saves more and is known for silently turning a 6 into an 8, so it has no
+//! place here.
+
+use super::arithmetic::{ArithmeticCoder, Symbol};
+use super::bitmap::Bitmap;
+
+/// Encode a bitmap as the content of a `JBIG2Decode` stream.
+pub(super) fn encode(bitmap: &Bitmap) -> Vec<u8> {
+    let data = encode_generic_region(bitmap);
+    let (width, height) = (bitmap.width() as u32, bitmap.height() as u32);
+    let mut out = Vec::with_capacity(data.len() + 80);
+
+    // Page information segment: number 0, type 48, page 1.
+    segment_header(&mut out, 0, 48, 19);
+    push_u32s(&mut out, &[width, height, 0, 0]); // size, unknown resolution
+    out.extend([1, 0, 0]); // lossless, no striping
+
+    // Immediate lossless generic region: number 1, type 39, page 1.
+    segment_header(&mut out, 1, 39, 26 + data.len() as u32);
+    push_u32s(&mut out, &[width, height, 0, 0]); // size, position
+    out.push(0); // combine with OR
+    out.push(0b1000); // template 0, typical prediction
+    out.extend([3, 0xFF, 0xFD, 0xFF, 2, 0xFE, 0xFE, 0xFE]); // adaptive pixels
+    out.extend(data);
+    out
+}
+
+fn segment_header(out: &mut Vec<u8>, number: u32, kind: u8, length: u32) {
+    push_u32s(out, &[number]);
+    out.extend([kind, 0, 1]);
+    push_u32s(out, &[length]);
+}
+
+fn push_u32s(out: &mut Vec<u8>, values: &[u32]) {
+    out.extend(values.iter().flat_map(|v| v.to_be_bytes()));
+}
+
+/// Code the pixels with template 0 and typical prediction (§6.2.5).
+fn encode_generic_region(bitmap: &Bitmap) -> Vec<u8> {
+    /// Context of the "same as the row above" flag (figure 8).
+    const TYPICAL: Symbol = 0x9B25;
+    let blank = vec![0; bitmap.width().div_ceil(64)];
+    let mut coder = ArithmeticCoder::new();
+    let (mut above2, mut above) = (&blank[..], &blank[..]);
+    let mut was_typical = false;
+    for y in 0..bitmap.height() {
+        let row = bitmap.row(y);
+        let typical = row == above;
+        coder.repeat(TYPICAL << 1 | u32::from(typical != was_typical), 1);
+        was_typical = typical;
+        if !typical {
+            encode_row([above2, above, row], bitmap.width(), &mut coder);
+        }
+        (above2, above) = (above, row);
+    }
+    coder.finish()
+}
+
+/// Code the pixels of a row, given the two rows above it.
+fn encode_row(rows: [&[u64]; 3], width: usize, coder: &mut ArithmeticCoder) {
+    // The current word of each row, between its two neighbours.
+    let mut words = rows.map(|row| [0, 0, row[0]]);
+    let mut read = 0;
+    for i in 0..rows[0].len() {
+        for (words, row) in words.iter_mut().zip(rows) {
+            *words = [words[1], words[2], row.get(i + 1).copied().unwrap_or(0)];
+        }
+        let [above2, above, row] = words;
+        let first = i * 64;
+        let mut busy = near_ink(above2, above, row);
+        if width - first < 64 {
+            busy &= !(!0 >> (width - first));
+        }
+        while busy != 0 {
+            let start = busy.leading_zeros() as usize;
+            let length = ((busy << start).leading_ones() as usize).min(AT_ONCE);
+            busy &= !0 >> 1 >> (start + length - 1);
+            // All that was skipped is paper surrounded by paper.
+            coder.repeat(0, first + start - read);
+            read = first + start + length;
+            coder.encode(symbols(words.map(|row| around(row, start)), length));
+        }
+    }
+    coder.repeat(0, width - read);
+}
+
+/// Pixels whose contexts fit in what [`around`] returns.
+const AT_ONCE: usize = 56;
+
+/// Pixels in a row with their contexts, given the three rows [`around`] them.
+///
+/// A context is made of pixels already coded: five on the second row above,
+/// seven on the row above, four on the row itself.
+#[inline(always)]
+fn symbols(rows: [u64; 3], count: usize) -> impl Iterator<Item = Symbol> {
+    let [mut above2, mut above, mut row] = rows;
+    (0..count).map(move |_| {
+        let symbol = above2 >> 57 << 12 & 0x1F000 | above >> 56 << 5 & 0x00FE0 | row >> 59;
+        above2 <<= 1;
+        above <<= 1;
+        row <<= 1;
+        symbol as Symbol
+    })
+}
+
+/// 64 pixels, from the fourth before `x`.
+#[inline(always)]
+fn around([before, word, after]: [u64; 3], x: usize) -> u64 {
+    let from_before = before << 60 | word >> 4;
+    let from_word = word << 60 | after >> 4;
+    from_before << x | from_word >> 1 >> (63 - x)
+}
+
+/// The pixels that are ink or have some in their context.
+fn near_ink(above2: [u64; 3], above: [u64; 3], row: [u64; 3]) -> u64 {
+    let or = |a: [u64; 3], b: [u64; 3]| [a[0] | b[0], a[1] | b[1], a[2] | b[2]];
+    let before = |[before, word, _]: [u64; 3], by: u32| word >> by | before << (64 - by);
+    let after = |[_, word, after]: [u64; 3], by: u32| word << by | after >> (64 - by);
+    let both = or(above2, above);
+    let all = or(both, row);
+    all[1]
+        | before(all, 1)
+        | before(all, 2)
+        | before(or(above, row), 3)
+        | before(row, 4)
+        | after(both, 1)
+        | after(both, 2)
+        | after(above, 3)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::arithmetic::tests::Decoder;
+    use super::*;
+
+    fn decode(data: &[u8], width: usize, height: usize) -> Vec<u8> {
+        let mut decoder = Decoder::new(data);
+        let mut pixels = vec![0u8; width * height];
+        let mut typical = 0;
+        for y in 0..height {
+            typical ^= decoder.decode(0x9B25);
+            for x in 0..width {
+                let at = |dx: isize, dy: usize| {
+                    let x = x as isize + dx;
+                    if x < 0 || x >= width as isize || y < dy {
+                        return 0;
+                    }
+                    usize::from(pixels[(y - dy) * width + x as usize])
+                };
+                pixels[y * width + x] = if typical == 1 {
+                    at(0, 1) as u8
+                } else {
+                    let window = |dy, range: std::ops::RangeInclusive<isize>| {
+                        range.fold(0, |bits, dx| bits << 1 | at(dx, dy))
+                    };
+                    decoder.decode(
+                        window(2, -2..=2) << 11 | window(1, -3..=3) << 4 | window(0, -4..=-1),
+                    )
+                };
+            }
+        }
+        pixels
+    }
+
+    fn assert_round_trip(width: usize, height: usize, ink: impl Fn(usize, usize) -> bool) {
+        let pixels: Vec<u8> = (0..width * height)
+            .map(|i| u8::from(ink(i % width, i / width)))
+            .collect();
+        let bitmap = Bitmap::from_pixels(width, height, &pixels);
+        let stream = encode(&bitmap);
+        assert!(stream.ends_with(&[0xFF, 0xAC]));
+        assert!(
+            decode(&stream[11 + 19 + 11 + 26..], width, height) == pixels,
+            "{width}x{height}"
+        );
+    }
+
+    #[test]
+    fn every_pixel_survives() {
+        assert_round_trip(200, 100, |_, _| false);
+        assert_round_trip(200, 100, |_, _| true);
+        assert_round_trip(211, 97, |x, y| (x / 7 + y / 5) % 3 == 0);
+        assert_round_trip(64, 64, |x, y| {
+            (x as i32 - 32).pow(2) + (y as i32 - 32).pow(2) < 500
+        });
+        for (width, height) in [(1, 1), (1, 9), (2, 3), (3, 3), (4, 1), (5, 40)] {
+            assert_round_trip(width, height, |x, y| (x * 5 + y * 3) % 4 < 2);
+        }
+        for width in [60, 61, 63, 64, 65, 67, 68, 127, 128, 129] {
+            assert_round_trip(width, 40, |x, y| (x + y) % 17 < 3 || x % 64 > 61);
+        }
+    }
+
+    #[test]
+    fn long_runs_of_paper_survive() {
+        // Rare dots bring the coder to its most confident state, in which it
+        // takes many pixels at a time.
+        assert_round_trip(3000, 200, |x, y| x == y * 13 % 2999);
+        // Longer than is coded at once.
+        assert_round_trip(100_000, 3, |x, y| x == 70_000 || (x, y) == (99_999, 1));
+        assert_round_trip(4 * 0x8000, 2, |x, _| x == 2 * 0x8000);
+    }
+
+    #[test]
+    fn noise_survives() {
+        // Noise exercises the carries and the stuffed bytes that text rarely
+        // reaches.
+        for seed in 1..20u64 {
+            let noise = |x: usize, y: usize| {
+                let mut z = (x as u64) << 32 ^ (y as u64) << 8 ^ seed;
+                z = (z ^ z >> 30).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ z >> 27).wrapping_mul(0x94D0_49BB_1331_11EB);
+                (z ^ z >> 31).is_multiple_of(seed)
+            };
+            assert_round_trip(131, 67, noise);
+        }
+    }
+}

@@ -1,132 +1,122 @@
+use crate::output::table_grid::GridAxes;
+
 use super::blocks::Block;
 
-fn build_table_grid(table_blocks: &[Block]) -> (Vec<Vec<String>>, usize, usize) {
-    let max_row = table_blocks
-        .iter()
-        .filter_map(|b| b.table_cell.map(|(r, _)| r))
-        .max()
-        .unwrap_or(0);
-    let max_col = table_blocks
-        .iter()
-        .filter_map(|b| b.table_cell.map(|(_, c)| c))
-        .max()
-        .unwrap_or(0);
+/// Widest padding applied to a column. Beyond it, aligning the other rows
+/// costs more than it helps the reader.
+const MAX_COLUMN_WIDTH: usize = 120;
 
-    let n_rows = max_row as usize + 1;
-    let n_cols = max_col as usize + 1;
+/// Render the cells of one table.
+pub(super) fn render_table(cells: &[&Block], out: &mut String, markdown: bool) {
+    let style = if markdown {
+        TableStyle {
+            row_start: "| ",
+            row_end: " |",
+            rule_separator: " | ",
+            paragraph_break: "<br>",
+        }
+    } else {
+        TableStyle {
+            row_start: "",
+            row_end: "",
+            rule_separator: "-+-",
+            paragraph_break: " ",
+        }
+    };
+    let positions = || {
+        cells
+            .iter()
+            .filter_map(|b| Some((b.cell?.row, b.cell?.col)))
+    };
+    let Some(axes) = GridAxes::fit(positions()) else {
+        return render_scattered(cells, &style, out, markdown);
+    };
 
-    let mut grid: Vec<Vec<String>> = vec![vec![String::new(); n_cols]; n_rows];
-    for block in table_blocks {
-        if let Some((r, c)) = block.table_cell {
-            let ri = r as usize;
-            let ci = c as usize;
-            if ri < n_rows && ci < n_cols {
-                grid[ri][ci] = block.text.clone();
+    let mut grid = vec![vec![String::new(); axes.cols.len()]; axes.rows.len()];
+    for block in cells {
+        if let Some(cell) = block.cell
+            && let Some((row, col)) = axes.slot(cell.row, cell.col)
+        {
+            let slot = &mut grid[row][col];
+            if !slot.is_empty() {
+                slot.push_str(style.paragraph_break);
             }
+            slot.push_str(&style.cell_text(block, markdown));
         }
     }
 
-    (grid, n_rows, n_cols)
-}
-
-/// Compute column widths with a minimum of 3.
-fn column_widths(grid: &[Vec<String>], n_cols: usize) -> Vec<usize> {
-    let mut widths = vec![3usize; n_cols];
-    for row in grid {
-        for (i, cell) in row.iter().enumerate() {
-            if i < n_cols {
-                widths[i] = widths[i].max(cell.len());
-            }
+    let mut widths = vec![3usize; axes.cols.len()];
+    for row in &grid {
+        for (width, cell) in widths.iter_mut().zip(row) {
+            *width = (*width).max(cell.chars().count()).min(MAX_COLUMN_WIDTH);
         }
     }
-    widths
-}
-
-/// Render table blocks as a GFM Markdown table.
-pub(super) fn render_table_gfm(table_blocks: &[Block], out: &mut String) {
-    let (grid, n_rows, n_cols) = build_table_grid(table_blocks);
-    if n_rows == 0 {
-        return;
-    }
-
-    // For GFM, apply inline formatting to cells.
-    let formatted_grid: Vec<Vec<String>> = grid
-        .iter()
-        .map(|row| {
-            row.iter()
-                .enumerate()
-                .map(|(ci, cell_text)| {
-                    // Find the original block to get bold/italic info.
-                    let block = table_blocks.iter().find(|b| {
-                        b.table_cell
-                            .is_some_and(|(_, c)| c as usize == ci && b.text == *cell_text)
-                    });
-                    match block {
-                        Some(b) if b.is_bold => format!("**{}**", cell_text),
-                        Some(b) if b.is_italic => format!("*{}*", cell_text),
-                        _ => cell_text.clone(),
-                    }
-                })
-                .collect()
-        })
-        .collect();
-
-    let widths = column_widths(&formatted_grid, n_cols);
-
-    for (i, row) in formatted_grid.iter().enumerate() {
-        let mut line = String::from("| ");
-        for (j, cell) in row.iter().enumerate() {
-            if j > 0 {
-                line.push_str(" | ");
-            }
-            let w = widths.get(j).copied().unwrap_or(3);
-            line.push_str(&format!("{:<width$}", cell, width = w));
-        }
-        line.push_str(" |");
-        out.push_str(&line);
-        out.push('\n');
-
-        // GFM separator after header row.
-        if i == 0 {
-            let mut sep = String::from("| ");
-            for (j, w) in widths.iter().enumerate() {
-                if j > 0 {
-                    sep.push_str(" | ");
-                }
-                sep.push_str(&"-".repeat(*w));
-            }
-            sep.push_str(" |");
-            out.push_str(&sep);
-            out.push('\n');
-        }
-    }
-}
-
-/// Render table blocks as aligned ASCII columns (plain text).
-pub(super) fn render_table_ascii(table_blocks: &[Block], out: &mut String) {
-    let (grid, _n_rows, n_cols) = build_table_grid(table_blocks);
-    let widths = column_widths(&grid, n_cols);
 
     for (i, row) in grid.iter().enumerate() {
-        let line: Vec<String> = row
-            .iter()
-            .enumerate()
-            .map(|(j, cell)| {
-                if j < widths.len() {
-                    format!("{:<width$}", cell, width = widths[j])
-                } else {
-                    cell.clone()
-                }
-            })
-            .collect();
-        out.push_str(&line.join(" | "));
+        out.push_str(style.row_start);
+        for (j, (cell, &width)) in row.iter().zip(&widths).enumerate() {
+            if j > 0 {
+                out.push_str(" | ");
+            }
+            out.push_str(cell);
+            out.extend(std::iter::repeat_n(
+                ' ',
+                width.saturating_sub(cell.chars().count()),
+            ));
+        }
+        out.push_str(style.row_end);
         out.push('\n');
 
-        // Separator after header row.
         if i == 0 {
-            let sep: Vec<String> = widths.iter().map(|w| "-".repeat(*w)).collect();
-            out.push_str(&sep.join("-+-"));
+            out.push_str(style.row_start);
+            for (j, &width) in widths.iter().enumerate() {
+                if j > 0 {
+                    out.push_str(style.rule_separator);
+                }
+                out.extend(std::iter::repeat_n('-', width));
+            }
+            out.push_str(style.row_end);
             out.push('\n');
+        }
+    }
+}
+
+/// One line per row, holding only the cells that exist.
+fn render_scattered(cells: &[&Block], style: &TableStyle, out: &mut String, markdown: bool) {
+    let mut sorted: Vec<_> = cells
+        .iter()
+        .filter_map(|b| Some((b.cell?.row, b.cell?.col, *b)))
+        .collect();
+    sorted.sort_by_key(|&(row, col, _)| (row, col));
+    for row in sorted.chunk_by(|a, b| a.0 == b.0) {
+        let line: Vec<String> = row
+            .iter()
+            .map(|(_, _, block)| style.cell_text(block, markdown))
+            .collect();
+        out.push_str(&line.join(" | "));
+        out.push_str(if markdown { "  \n" } else { "\n" });
+    }
+}
+
+struct TableStyle {
+    row_start: &'static str,
+    row_end: &'static str,
+    rule_separator: &'static str,
+    paragraph_break: &'static str,
+}
+
+impl TableStyle {
+    /// A row is one line of output, so nothing in a cell may end it.
+    fn cell_text(&self, block: &Block, markdown: bool) -> String {
+        let text = if markdown {
+            super::render::format_inline_markdown(block).replace('|', "\\|")
+        } else {
+            block.text.clone()
+        };
+        if text.contains(['\n', '\r']) {
+            text.lines().collect::<Vec<_>>().join(self.paragraph_break)
+        } else {
+            text
         }
     }
 }

@@ -7,6 +7,8 @@
 mod events;
 #[path = "body/helpers.rs"]
 mod helpers;
+#[path = "body/math.rs"]
+mod math;
 #[path = "body/media.rs"]
 mod media;
 #[path = "body/paragraphs.rs"]
@@ -24,13 +26,17 @@ use quick_xml::events::Event;
 use quick_xml::reader::Reader;
 
 use crate::error::Warning;
+use crate::formats::package::decode_xml;
+use crate::formats::xml_utils::resolve_general_ref;
 use crate::pipeline::PrimitiveSink;
 
 use self::events::{
-    BodyEventContext, handle_empty_event, handle_end_event, handle_general_ref_event,
-    handle_start_event, handle_text_event, handle_xml_error,
+    BodyEventContext, finish_paragraph, handle_end_event, handle_start_event, handle_text,
+    handle_xml_error,
 };
 use self::state::BodyParserState;
+use super::numbering::Numbering;
+use super::rels::PartMedia;
 use super::types::*;
 use warnings::{
     emit_flattening_summary_warnings, emit_media_ambiguity_summary_warnings,
@@ -41,66 +47,85 @@ use warnings::{
 // Body XML parsing (the main loop)
 // ---------------------------------------------------------------------------
 
+/// What reading a part tells about it beyond its primitives.
+pub(crate) struct BodyOutcome {
+    pub is_malformed: bool,
+    /// `w:lastRenderedPageBreak` markers left by the last layout.
+    pub rendered_page_breaks: u32,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn parse_body_xml(
     xml: &[u8],
     styles: &HashMap<String, ResolvedStyle>,
-    numbering: &HashMap<(String, u8), NumberingLevel>,
+    numbering: &Numbering,
     rels: &HashMap<String, Relationship>,
-    media: &HashMap<String, Vec<u8>>,
+    media: &PartMedia,
     primitives: &mut impl PrimitiveSink,
     source_order: &mut u64,
     current_page: &mut u32,
     y_position: &mut f32,
+    next_table_id: &mut u32,
     warnings: &mut Vec<Warning>,
     part_ctx: PartContext,
-) -> bool {
-    let mut reader = Reader::from_reader(xml);
-    reader.config_mut().trim_text(false);
-    let mut buf = Vec::new();
-    let mut state = BodyParserState::new();
-    let mut had_xml_error = false;
+) -> BodyOutcome {
+    let xml = decode_xml(xml);
+    let mut reader = Reader::from_str(&xml);
+    reader.config_mut().expand_empty_elements = true;
+    let mut state = BodyParserState::default();
+    let mut is_malformed = false;
+    let mut ctx = BodyEventContext {
+        styles,
+        numbering,
+        rels,
+        media,
+        primitives,
+        source_order,
+        current_page,
+        y_position,
+        next_table_id,
+        warnings,
+        part_ctx,
+    };
 
     loop {
-        let mut event_ctx = BodyEventContext {
-            styles,
-            numbering,
-            rels,
-            media,
-            primitives,
-            source_order,
-            current_page,
-            y_position,
-            warnings,
-            part_ctx,
-        };
-
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) => handle_start_event(e, &mut state, &mut event_ctx),
-            Ok(Event::Empty(ref e)) => handle_empty_event(e, &mut state, &mut event_ctx),
-            Ok(Event::Text(ref e)) => handle_text_event(e, &mut state),
-            Ok(Event::GeneralRef(ref e)) => handle_general_ref_event(e, &mut state),
-            Ok(Event::End(ref e)) => handle_end_event(e, &mut state, &mut event_ctx),
+        match reader.read_event() {
+            Ok(Event::Start(ref e)) => handle_start_event(e, &mut state, &mut ctx),
+            Ok(Event::Text(ref e)) => handle_text(e, &mut state),
+            Ok(Event::CData(ref e)) => handle_text(e, &mut state),
+            // DOCX defines no entity of its own, so unknown ones are dropped.
+            Ok(Event::GeneralRef(ref e)) => {
+                if let Some(character) = resolve_general_ref(e) {
+                    handle_text(character.encode_utf8(&mut [0; 4]), &mut state);
+                }
+            }
+            Ok(Event::End(ref e)) => handle_end_event(e, &mut state, &mut ctx),
             Ok(Event::Eof) => break,
             Err(e) => {
-                had_xml_error = true;
-                handle_xml_error(
-                    &state,
-                    *event_ctx.current_page,
-                    part_ctx,
-                    event_ctx.warnings,
-                    e,
-                );
+                is_malformed = true;
+                handle_xml_error(&state, *ctx.current_page, part_ctx, ctx.warnings, e);
                 break;
             }
             _ => {}
         }
-        buf.clear();
+    }
+
+    // A part cut short still holds the paragraph and tables it was in.
+    finish_paragraph(&mut state, &mut ctx);
+    while let Some(outer) = state.outer_flows.pop() {
+        state.flow = outer;
+        finish_paragraph(&mut state, &mut ctx);
+    }
+    while state.table_stack.depth() > 0 {
+        state.table_stack.close(ctx.primitives);
     }
 
     emit_flattening_summary_warnings(&state.flattening_summaries, warnings);
     emit_media_ambiguity_summary_warnings(&state.media_ambiguity_summaries, warnings);
     emit_scoped_issue_summary_warnings(&state.scoped_issue_summaries, warnings);
 
-    had_xml_error
+    BodyOutcome {
+        is_malformed,
+        rendered_page_breaks: state.rendered_page_breaks,
+    }
 }

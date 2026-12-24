@@ -4,12 +4,18 @@ use crate::error::{Warning, WarningKind};
 use crate::model::{HintKind, Primitive, SemanticHint};
 use crate::pipeline::PrimitiveSink;
 
-use super::super::types::TableContext;
-use super::helpers::push_hint_once;
 use super::state::{
     CellFinalizeWarningScope, DocxWarningContext, FlattenedTableContext, ScopedIssueKind,
 };
 use super::warnings::{push_unique_warning, record_scoped_issue_summary};
+
+/// Columns Word allows in a table. A span may exceed it only up to the number
+/// of columns the table grid declares, so that a few bytes cannot claim
+/// millions of cells.
+const MAX_COLUMNS: u32 = 63;
+
+/// Ancestor cells recorded on the content of a nested table.
+const MAX_RECORDED_ANCESTRY: usize = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum VerticalMergeRole {
@@ -36,58 +42,139 @@ struct BufferedTableCell {
     primitive_indices: Vec<usize>,
 }
 
+/// A vertical merge that the next row may continue.
 #[derive(Debug, Clone, Copy)]
-struct VerticalMergeOrigin {
-    record_idx: usize,
+struct VerticalMerge {
+    origin: usize,
+    last_row: u32,
     has_explicit_restart: bool,
 }
 
-#[derive(Debug, Clone)]
+/// The tables open at this point, outermost first.
+///
+/// Their content waits here until the outermost one ends, because a cell only
+/// knows its row span once the rows below it have been read.
+#[derive(Debug, Default)]
+pub(super) struct TableStack {
+    open: Vec<ActiveTableState>,
+    pending: Vec<Primitive>,
+}
+
+impl TableStack {
+    pub(super) fn last(&self) -> Option<&ActiveTableState> {
+        self.open.last()
+    }
+
+    pub(super) fn last_mut(&mut self) -> Option<&mut ActiveTableState> {
+        self.open.last_mut()
+    }
+
+    pub(super) fn depth(&self) -> u32 {
+        self.open.len() as u32
+    }
+
+    pub(super) fn open(&mut self, table_id: u32, ancestry: Vec<FlattenedTableContext>) {
+        self.open.push(ActiveTableState::new(table_id, ancestry));
+    }
+
+    /// Close the innermost table and place its content.
+    pub(super) fn close(&mut self, primitives: &mut impl PrimitiveSink) {
+        let Some(table) = self.open.pop() else {
+            return;
+        };
+        for cell in &table.buffered_cells {
+            for &index in &cell.primitive_indices {
+                if let Some(primitive) = self.pending.get_mut(index) {
+                    table.place(cell, primitive);
+                }
+            }
+        }
+        if self.open.is_empty() {
+            for primitive in self.pending.drain(..) {
+                primitives.emit(primitive);
+            }
+        }
+    }
+
+    /// Emit into the current cell, or directly when no table is open.
+    pub(super) fn emit(&mut self, primitive: Primitive, primitives: &mut impl PrimitiveSink) {
+        if let Some(table) = self.open.last_mut() {
+            table.record_primitive(self.pending.len());
+            self.pending.push(primitive);
+        } else {
+            primitives.emit(primitive);
+        }
+    }
+}
+
+#[derive(Debug)]
 pub(super) struct ActiveTableState {
-    pub(super) table_id: u64,
-    layout: TableContext,
+    pub(super) table_id: u32,
+    row: u32,
+    col: u32,
+    /// Columns declared by `w:tblGrid`.
+    grid_columns: u32,
+    current_cell_colspan: u32,
+    /// Whether the current row is marked as a repeating header row.
+    current_row_is_header: bool,
     current_cell_vmerge: VerticalMergeRole,
     current_cell_record_idx: Option<usize>,
     in_cell: bool,
-    pending_primitives: Vec<Primitive>,
     buffered_cells: Vec<BufferedTableCell>,
-    active_vertical_merges: HashMap<u32, VerticalMergeOrigin>,
+    /// By first column.
+    vertical_merges: HashMap<u32, VerticalMerge>,
     flattened_ancestry: Vec<FlattenedTableContext>,
 }
 
 impl ActiveTableState {
-    pub(super) fn new(table_id: u64, flattened_ancestry: Vec<FlattenedTableContext>) -> Self {
+    fn new(table_id: u32, flattened_ancestry: Vec<FlattenedTableContext>) -> Self {
         Self {
             table_id,
-            layout: TableContext::new(),
+            row: 0,
+            col: 0,
+            grid_columns: 0,
+            current_cell_colspan: 1,
+            current_row_is_header: false,
             current_cell_vmerge: VerticalMergeRole::None,
             current_cell_record_idx: None,
             in_cell: false,
-            pending_primitives: Vec::new(),
             buffered_cells: Vec::new(),
-            active_vertical_merges: HashMap::new(),
+            vertical_merges: HashMap::new(),
             flattened_ancestry,
         }
     }
 
+    pub(super) fn note_grid_column(&mut self) {
+        self.grid_columns += 1;
+    }
+
     pub(super) fn start_row(&mut self) {
-        self.layout.current_col = 0;
-        self.layout.current_row_is_header = false;
+        self.col = 0;
+        self.current_row_is_header = false;
+    }
+
+    /// Leave the first columns of the row empty (`w:gridBefore`).
+    pub(super) fn skip_columns(&mut self, columns: u32) {
+        self.col = self.clamp_columns(columns);
     }
 
     pub(super) fn start_cell(&mut self) {
         self.in_cell = true;
-        self.layout.current_cell_colspan = 1;
+        self.current_cell_colspan = 1;
         self.current_cell_vmerge = VerticalMergeRole::None;
         self.current_cell_record_idx = None;
     }
 
     pub(super) fn note_header_row(&mut self, enabled: bool) {
-        self.layout.current_row_is_header = enabled;
+        self.current_row_is_header = enabled;
     }
 
     pub(super) fn set_current_colspan(&mut self, colspan: u32) {
-        self.layout.current_cell_colspan = colspan.max(1);
+        self.current_cell_colspan = self.clamp_columns(colspan).max(1);
+    }
+
+    fn clamp_columns(&self, columns: u32) -> u32 {
+        columns.min(self.grid_columns.max(MAX_COLUMNS))
     }
 
     pub(super) fn set_vertical_merge_role(&mut self, role: VerticalMergeRole) {
@@ -105,26 +192,18 @@ impl ActiveTableState {
 
         match self.current_cell_vmerge {
             VerticalMergeRole::None => {}
-            VerticalMergeRole::Restart => {
-                let idx = self.ensure_current_cell_record();
-                for col in self.layout.current_col
-                    ..self.layout.current_col + self.layout.current_cell_colspan.max(1)
-                {
-                    self.active_vertical_merges.insert(
-                        col,
-                        VerticalMergeOrigin {
-                            record_idx: idx,
-                            has_explicit_restart: true,
-                        },
-                    );
-                }
-            }
+            VerticalMergeRole::Restart => self.start_vertical_merge(true),
             VerticalMergeRole::Continue => {
-                let Some(origin) = self
-                    .active_vertical_merges
-                    .get(&self.layout.current_col)
-                    .copied()
-                else {
+                let row = self.row;
+                let colspan = self.current_cell_colspan;
+                let merge = self
+                    .vertical_merges
+                    .get_mut(&self.col)
+                    .filter(|merge| merge.last_row + 1 == row);
+                if merge
+                    .as_ref()
+                    .is_none_or(|merge| !merge.has_explicit_restart)
+                {
                     push_unique_warning(
                         warning_ctx.warnings,
                         warning_ctx.warning_dedup_keys,
@@ -145,63 +224,30 @@ impl ActiveTableState {
                         warning_ctx.current_page,
                         ScopedIssueKind::VerticalMergeWithoutRestart,
                     );
-                    let idx = self.ensure_current_cell_record();
-                    for col in self.layout.current_col
-                        ..self.layout.current_col + self.layout.current_cell_colspan.max(1)
-                    {
-                        self.active_vertical_merges.insert(
-                            col,
-                            VerticalMergeOrigin {
-                                record_idx: idx,
-                                has_explicit_restart: false,
-                            },
-                        );
-                    }
+                }
+                let Some(merge) = merge else {
+                    self.start_vertical_merge(false);
                     return;
                 };
 
-                if !origin.has_explicit_restart {
-                    push_unique_warning(
-                        warning_ctx.warnings,
-                        warning_ctx.warning_dedup_keys,
-                        format!("vmerge_without_restart:{}", scope.summary.key),
-                        Warning {
-                            kind: WarningKind::PartialExtraction,
-                            message: format!(
-                                "DOCX {} continues a vertical merge without a matching restart cell",
-                                scope.warning.location
-                            ),
-                            page: Some(warning_ctx.current_page),
-                        },
-                    );
-                    record_scoped_issue_summary(
-                        warning_ctx.scoped_issue_summaries,
-                        scope.summary.key,
-                        scope.summary.location,
-                        warning_ctx.current_page,
-                        ScopedIssueKind::VerticalMergeWithoutRestart,
-                    );
-                }
-
-                let origin_idx = origin.record_idx;
+                merge.last_row = row;
+                let origin_idx = merge.origin;
+                self.current_cell_record_idx = Some(origin_idx);
                 let origin = &mut self.buffered_cells[origin_idx];
-                if origin.colspan != self.layout.current_cell_colspan.max(1) {
+                origin.rowspan = row - origin.row + 1;
+                if origin.colspan != colspan {
                     push_unique_warning(
                         warning_ctx.warnings,
                         warning_ctx.warning_dedup_keys,
                         format!(
                             "vmerge_colspan_mismatch:{}:{}:{}",
-                            scope.summary.key,
-                            self.layout.current_cell_colspan.max(1),
-                            origin.colspan
+                            scope.summary.key, colspan, origin.colspan
                         ),
                         Warning {
                             kind: WarningKind::PartialExtraction,
                             message: format!(
                                 "DOCX {} continues a vertical merge with colspan {} but the restart cell used colspan {}",
-                                scope.warning.location,
-                                self.layout.current_cell_colspan.max(1),
-                                origin.colspan
+                                scope.warning.location, colspan, origin.colspan
                             ),
                             page: Some(warning_ctx.current_page),
                         },
@@ -214,10 +260,20 @@ impl ActiveTableState {
                         ScopedIssueKind::VerticalMergeColspanMismatch,
                     );
                 }
-                origin.rowspan += 1;
-                self.current_cell_record_idx = Some(origin_idx);
             }
         }
+    }
+
+    fn start_vertical_merge(&mut self, has_explicit_restart: bool) {
+        let origin = self.ensure_current_cell_record();
+        self.vertical_merges.insert(
+            self.col,
+            VerticalMerge {
+                origin,
+                last_row: self.row,
+                has_explicit_restart,
+            },
+        );
     }
 
     fn ensure_current_cell_record(&mut self) -> usize {
@@ -227,144 +283,96 @@ impl ActiveTableState {
 
         let idx = self.buffered_cells.len();
         self.buffered_cells.push(BufferedTableCell {
-            row: self.layout.current_row,
-            col: self.layout.current_col,
+            row: self.row,
+            col: self.col,
             rowspan: 1,
-            colspan: self.layout.current_cell_colspan.max(1),
-            is_header: self.layout.current_row_is_header,
+            colspan: self.current_cell_colspan,
+            is_header: self.current_row_is_header,
             primitive_indices: Vec::new(),
         });
         self.current_cell_record_idx = Some(idx);
         idx
     }
 
-    pub(super) fn push_pending_primitive(&mut self, primitive: Primitive) {
-        let primitive_idx = self.pending_primitives.len();
-        let cell_idx = self.ensure_current_cell_record();
-        self.pending_primitives.push(primitive);
-        self.buffered_cells[cell_idx]
-            .primitive_indices
-            .push(primitive_idx);
+    fn record_primitive(&mut self, index: usize) {
+        let cell = self.ensure_current_cell_record();
+        self.buffered_cells[cell].primitive_indices.push(index);
     }
 
     pub(super) fn finish_cell(&mut self) {
         self.in_cell = false;
-        self.layout.current_col += self.layout.current_cell_colspan.max(1);
-        self.layout.current_cell_colspan = 1;
+        self.col = self.col.saturating_add(self.current_cell_colspan);
+        self.current_cell_colspan = 1;
         self.current_cell_vmerge = VerticalMergeRole::None;
         self.current_cell_record_idx = None;
     }
 
     pub(super) fn finish_row(&mut self) {
-        self.layout.current_row += 1;
+        self.row += 1;
     }
 
-    fn annotate_flattened_table_primitives(&mut self) {
-        if self.flattened_ancestry.is_empty() {
-            return;
+    /// Record on `primitive` that it is in `cell`, and where the table is.
+    fn place(&self, cell: &BufferedTableCell, primitive: &mut Primitive) {
+        let mut push = |kind| primitive.hints.push(SemanticHint::from_format(kind));
+        for &FlattenedTableContext {
+            row, col, depth, ..
+        } in &self.flattened_ancestry
+        {
+            push(HintKind::ContainedInTableCell { row, col, depth });
+            push(HintKind::FlattenedFromTableCell { row, col, depth });
         }
 
-        for primitive in &mut self.pending_primitives {
-            for flattened_parent_cell in &self.flattened_ancestry {
-                push_hint_once(
-                    primitive,
-                    SemanticHint::from_format(HintKind::ContainedInTableCell {
-                        row: flattened_parent_cell.row,
-                        col: flattened_parent_cell.col,
-                        depth: flattened_parent_cell.depth,
-                    }),
-                );
-                push_hint_once(
-                    primitive,
-                    SemanticHint::from_format(HintKind::FlattenedFromTableCell {
-                        row: flattened_parent_cell.row,
-                        col: flattened_parent_cell.col,
-                        depth: flattened_parent_cell.depth,
-                    }),
-                );
+        let &BufferedTableCell {
+            row,
+            col,
+            rowspan,
+            colspan,
+            ..
+        } = cell;
+        push(HintKind::ContainedInTableCell { row, col, depth: 0 });
+        push(if cell.is_header {
+            HintKind::TableHeader {
+                row,
+                col,
+                rowspan,
+                colspan,
             }
-        }
-    }
-
-    pub(super) fn flush_pending_primitives(mut self, primitives: &mut impl PrimitiveSink) {
-        self.annotate_flattened_table_primitives();
-        for cell in &self.buffered_cells {
-            for &primitive_idx in &cell.primitive_indices {
-                if let Some(primitive) = self.pending_primitives.get_mut(primitive_idx) {
-                    primitive.hints.retain(|hint| {
-                        !matches!(
-                            hint.kind,
-                            HintKind::TableCell { .. } | HintKind::TableHeader { .. }
-                        )
-                    });
-                    let table_hint = if cell.is_header {
-                        SemanticHint::from_format(HintKind::TableHeader {
-                            col: cell.col,
-                            rowspan: cell.rowspan,
-                            colspan: cell.colspan,
-                        })
-                    } else {
-                        SemanticHint::from_format(HintKind::TableCell {
-                            row: cell.row,
-                            col: cell.col,
-                            rowspan: cell.rowspan,
-                            colspan: cell.colspan,
-                        })
-                    };
-                    push_hint_once(
-                        primitive,
-                        SemanticHint::from_format(HintKind::ContainedInTableCell {
-                            row: cell.row,
-                            col: cell.col,
-                            depth: self.flattened_ancestry.len() as u32,
-                        }),
-                    );
-                    push_hint_once(primitive, table_hint);
-                }
+        } else {
+            HintKind::TableCell {
+                row,
+                col,
+                rowspan,
+                colspan,
             }
-        }
-
-        for primitive in self.pending_primitives {
-            primitives.emit(primitive);
-        }
+        });
+        push(HintKind::InTable { id: self.table_id });
     }
 
-    pub(super) fn append_into_parent(mut self, parent: &mut ActiveTableState) {
-        self.annotate_flattened_table_primitives();
-        let offset = parent.pending_primitives.len();
-        for cell in &mut self.buffered_cells {
-            for primitive_idx in &mut cell.primitive_indices {
-                *primitive_idx += offset;
-            }
-        }
-        parent.pending_primitives.extend(self.pending_primitives);
-        parent.buffered_cells.extend(self.buffered_cells);
-    }
-
+    /// The ancestry of a table that opens here, if this is inside a cell.
     pub(super) fn current_flattened_child_context(&self) -> Option<Vec<FlattenedTableContext>> {
         self.in_cell.then(|| {
             let mut ancestry = self.flattened_ancestry.clone();
-            ancestry.push(FlattenedTableContext {
-                table_id: self.table_id,
-                row: self.layout.current_row,
-                col: self.layout.current_col,
-                depth: ancestry.len() as u32 + 1,
-            });
+            if ancestry.len() < MAX_RECORDED_ANCESTRY {
+                ancestry.push(FlattenedTableContext {
+                    table_id: self.table_id,
+                    row: self.row,
+                    col: self.col,
+                    depth: ancestry.len() as u32 + 1,
+                });
+            }
             ancestry
         })
     }
 
+    pub(super) fn current_cell(&self) -> Option<(u32, u32)> {
+        self.in_cell.then_some((self.row, self.col))
+    }
+
     pub(super) fn current_cell_warning_scope(&self) -> Option<(String, String)> {
-        self.in_cell.then(|| {
+        self.current_cell().map(|(row, col)| {
             (
-                format!(
-                    "table:{}:{}:{}",
-                    self.table_id, self.layout.current_row, self.layout.current_col
-                ),
-                format!(
-                    "table cell ({}, {})",
-                    self.layout.current_row, self.layout.current_col
-                ),
+                format!("table:{}:{row}:{col}", self.table_id),
+                format!("table cell ({row}, {col})"),
             )
         })
     }

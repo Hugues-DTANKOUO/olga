@@ -1,12 +1,14 @@
 //! ZIP and relationship (.rels) parsing for DOCX.
 
 use std::collections::HashMap;
-use std::io::{Cursor, Read};
+use std::io::Cursor;
+use std::sync::Arc;
 
 use quick_xml::events::Event;
 use quick_xml::reader::Reader;
 
 use crate::error::{IdpError, IdpResult, Warning, WarningKind};
+use crate::formats::package::{decode_xml, read_part, resolve_part_path};
 use crate::formats::xml_utils::{attr_value, local_name};
 
 use super::types::{DocxPackageIssueCounts, RelType, Relationship};
@@ -19,12 +21,7 @@ pub(crate) fn read_zip_entry(
     archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
     path: &str,
 ) -> IdpResult<Vec<u8>> {
-    let mut entry = archive
-        .by_name(path)
-        .map_err(|_| IdpError::MissingPart(path.to_string()))?;
-    let mut buf = Vec::with_capacity(entry.size() as usize);
-    entry.read_to_end(&mut buf)?;
-    Ok(buf)
+    read_part(archive, path)?.ok_or_else(|| IdpError::MissingPart(path.to_string()))
 }
 
 pub(crate) fn read_zip_entry_opt(
@@ -63,32 +60,51 @@ pub(crate) struct DocumentPageCounts {
     pub explicit_pages: Option<u32>,
 }
 
-pub(crate) fn collect_media(
-    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
-    rels: &HashMap<String, Relationship>,
-    warnings: &mut Vec<Warning>,
-    package_issue_counts: &mut DocxPackageIssueCounts,
-) -> HashMap<String, Vec<u8>> {
-    let mut media = HashMap::new();
-    for (rid, rel) in rels {
-        if rel.rel_type == RelType::Image && !rel.is_external {
-            let path = format!("{}{}", super::PATH_WORD_PREFIX, rel.target);
-            match read_zip_entry(archive, &path) {
-                Ok(data) => {
-                    media.insert(rid.clone(), data);
-                }
-                Err(_) => {
-                    package_issue_counts.missing_media_payloads += 1;
-                    warnings.push(Warning {
-                        kind: WarningKind::MissingMedia,
-                        message: format!("Media not found in ZIP: {} (rel {})", path, rid),
-                        page: None,
-                    });
-                }
+/// Image payloads of one part, by relationship id.
+pub(crate) type PartMedia = HashMap<String, Arc<[u8]>>;
+
+/// Images already read, by path: headers often repeat the same logo.
+#[derive(Default)]
+pub(crate) struct MediaCache {
+    payloads: HashMap<String, Option<Arc<[u8]>>>,
+}
+
+impl MediaCache {
+    /// Load the images `source` refers to.
+    pub(crate) fn collect(
+        &mut self,
+        archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
+        source: &str,
+        rels: &HashMap<String, Relationship>,
+        warnings: &mut Vec<Warning>,
+        package_issue_counts: &mut DocxPackageIssueCounts,
+    ) -> PartMedia {
+        let mut images: Vec<(&String, &Relationship)> = rels
+            .iter()
+            .filter(|(_, rel)| rel.rel_type == RelType::Image && !rel.is_external)
+            .collect();
+        images.sort_by_key(|(id, _)| id.as_str());
+
+        let mut media = PartMedia::new();
+        for (id, rel) in images {
+            let path = resolve_part_path(source, &rel.target);
+            let payload = self
+                .payloads
+                .entry(path.clone())
+                .or_insert_with(|| read_zip_entry_opt(archive, &path).map(Arc::from));
+            if let Some(payload) = payload {
+                media.insert(id.clone(), Arc::clone(payload));
+            } else {
+                package_issue_counts.missing_media_payloads += 1;
+                warnings.push(Warning {
+                    kind: WarningKind::MissingMedia,
+                    message: format!("Media not found in ZIP: {path} (rel {id})"),
+                    page: None,
+                });
             }
         }
+        media
     }
-    media
 }
 
 // ---------------------------------------------------------------------------
@@ -117,14 +133,15 @@ pub(crate) fn parse_rels(
         }
     };
 
-    let mut reader = Reader::from_reader(xml.as_slice());
+    let xml = decode_xml(&xml);
+    let mut reader = Reader::from_str(&xml);
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Empty(ref e)) | Ok(Event::Start(ref e))
-                if local_name(e.name().as_ref()) == b"Relationship".as_slice() =>
+                if local_name(e.name()) == "Relationship" =>
             {
                 let mut id = String::new();
                 let mut rel_type = String::new();
@@ -132,11 +149,11 @@ pub(crate) fn parse_rels(
                 let mut is_external = false;
 
                 for attr in e.attributes().flatten() {
-                    match local_name(attr.key.as_ref()).as_slice() {
-                        b"Id" => id = attr_value(&attr),
-                        b"Type" => rel_type = attr_value(&attr),
-                        b"Target" => target = attr_value(&attr),
-                        b"TargetMode" => {
+                    match local_name(attr.key) {
+                        "Id" => id = attr_value(&attr),
+                        "Type" => rel_type = attr_value(&attr),
+                        "Target" => target = attr_value(&attr),
+                        "TargetMode" => {
                             is_external = attr_value(&attr).eq_ignore_ascii_case("External")
                         }
                         _ => {}
@@ -184,7 +201,8 @@ fn read_app_page_count(
 }
 
 fn parse_app_page_count(xml: &[u8]) -> Result<Option<u32>, quick_xml::Error> {
-    let mut reader = Reader::from_reader(xml);
+    let xml = decode_xml(xml);
+    let mut reader = Reader::from_str(&xml);
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
     let mut in_pages = false;
@@ -192,14 +210,13 @@ fn parse_app_page_count(xml: &[u8]) -> Result<Option<u32>, quick_xml::Error> {
     loop {
         match reader.read_event_into(&mut buf)? {
             Event::Start(ref e) => {
-                in_pages = local_name(e.name().as_ref()) == b"Pages";
+                in_pages = local_name(e.name()) == "Pages";
             }
-            Event::End(ref e) if local_name(e.name().as_ref()) == b"Pages" => {
+            Event::End(ref e) if local_name(e.name()) == "Pages" => {
                 in_pages = false;
             }
             Event::Text(e) if in_pages => {
-                let raw = String::from_utf8_lossy(e.as_ref()).into_owned();
-                let count = raw.trim().parse::<u32>().ok().filter(|count| *count > 0);
+                let count = e.trim().parse::<u32>().ok().filter(|count| *count > 0);
                 return Ok(count);
             }
             Event::Eof => return Ok(None),
@@ -212,7 +229,8 @@ fn parse_app_page_count(xml: &[u8]) -> Result<Option<u32>, quick_xml::Error> {
 pub(crate) fn parse_document_page_counts(
     xml: &[u8],
 ) -> Result<DocumentPageCounts, quick_xml::Error> {
-    let mut reader = Reader::from_reader(xml);
+    let xml = decode_xml(xml);
+    let mut reader = Reader::from_str(&xml);
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
     let mut rendered_breaks = 0_u32;
@@ -221,13 +239,14 @@ pub(crate) fn parse_document_page_counts(
     loop {
         match reader.read_event_into(&mut buf)? {
             Event::Empty(ref e) | Event::Start(ref e) => {
-                let name = local_name(e.name().as_ref());
-                if name == b"lastRenderedPageBreak" {
+                let name = local_name(e.name());
+                if name == "lastRenderedPageBreak" {
                     rendered_breaks += 1;
-                } else if name == b"br" {
-                    let is_page_break = e.attributes().flatten().any(|attr| {
-                        local_name(attr.key.as_ref()) == b"type" && attr_value(&attr) == "page"
-                    });
+                } else if name == "br" {
+                    let is_page_break = e
+                        .attributes()
+                        .flatten()
+                        .any(|attr| local_name(attr.key) == "type" && attr_value(&attr) == "page");
                     if is_page_break {
                         explicit_breaks += 1;
                     }

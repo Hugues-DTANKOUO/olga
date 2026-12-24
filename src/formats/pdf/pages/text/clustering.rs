@@ -1,16 +1,12 @@
 //! Skew-aware line clustering for raw PDF characters.
 //!
-//! The clustering algorithm is non-expansive (pairwise gap comparison against
-//! the previous char only) to prevent a drifting skewed line from absorbing
-//! the next line; this matches the convention used by mainstream PDF text
-//! extractors (see pdfminer.six in ATTRIBUTION.md) and replaces an earlier
-//! elastic [min, max] range that was historically used.
+//! A line is held to the baseline of its topmost char, so that it can neither
+//! drift into the next one nor be led there step by step by the baselines of a
+//! neighbouring column.
 
 use std::cmp::Ordering;
 
 use crate::formats::pdf::types::*;
-
-use super::direction::is_vertical_rotation;
 
 /// Line-clustering tolerance as a fraction of the character's `font_size`.
 ///
@@ -26,14 +22,11 @@ use super::direction::is_vertical_rotation;
 /// We pick 0.30 (tighter than pdfminer.six's 0.50) because we cluster on
 /// **baselines projected onto the page-normal axis** — skew has already
 /// been factored out, so a tighter tolerance doesn't punish skewed scans.
-///
-/// Shared with [`reorder`](super::reorder) so the extract_spans path uses the
-/// same geometric threshold.
-pub(super) const LINE_CLUSTER_TOLERANCE: f32 = 0.30;
+const LINE_CLUSTER_TOLERANCE: f32 = 0.30;
 
 /// Maximum absolute rotation (deg) at which a char is considered horizontal
-/// for the purpose of skew estimation. Chars beyond this are either vertical
-/// (CJK column text) or outliers (rotated stamps, watermarks).
+/// for the purpose of skew estimation. Chars beyond this are outliers (rotated
+/// stamps, watermarks).
 const SKEW_MAX_ANGLE_DEG: f32 = 15.0;
 
 /// Median absolute deviation (deg) above which we abandon the per-glyph
@@ -46,27 +39,12 @@ const SKEW_MAD_MAX_DEG: f32 = 2.0;
 /// Below this, small samples are noisy and we default to `theta = 0`.
 const SKEW_MIN_SAMPLE: usize = 3;
 
-/// Cluster raw chars into visual lines, order the lines ascending by
-/// baseline (preserving the historical `y` ordering), and sort chars within
-/// each line by `x` (ascending) so that even skewed or rotated-scan pages
-/// yield the correct reading order.
-///
-/// Vertical rotated chars (90°/270°) are kept together by `raw_x` proximity
-/// instead of `raw_y` overlap because their advance axis is Y, not X.
+/// Cluster raw chars into visual lines, order the lines from the top of the
+/// page down, and sort chars within each line by `x` (ascending) so that even
+/// skewed or rotated-scan pages yield the correct reading order.
 pub(super) fn cluster_chars_into_lines(chars: &[RawChar]) -> Vec<&RawChar> {
-    if chars.is_empty() {
-        return Vec::new();
-    }
-
-    // Separate vertical-rotation chars; they cluster along the X axis instead.
-    let (vertical, horizontal): (Vec<&RawChar>, Vec<&RawChar>) = chars
-        .iter()
-        .partition(|c| is_vertical_rotation(c.rotation_degrees));
-
-    let mut out: Vec<&RawChar> = Vec::with_capacity(chars.len());
-    out.extend(order_horizontal_chars_by_line(&horizontal));
-    out.extend(order_vertical_chars_by_column(&vertical));
-    out
+    let chars: Vec<&RawChar> = chars.iter().collect();
+    order_horizontal_chars_by_line(&chars)
 }
 
 /// Estimate the page's text-baseline angle from the PDF text matrix encoded in
@@ -162,12 +140,10 @@ fn median_abs_deviation(xs: &[f32], med: f32) -> f32 {
 ///   3. Sort by perpendicular (`y_proj`) descending — PDF y-up convention
 ///      means the *top* of the page has the largest y. This is the
 ///      top-to-bottom reading order that every PDF text extractor uses.
-///   4. Cluster into lines with **pairwise** gap comparison, using a fixed
-///      tolerance of `LINE_CLUSTER_TOLERANCE · font_size`. Critically, we
-///      do NOT expand an elastic [min, max] range as chars accumulate —
-///      that was the old bug where a skewed line's drifting bbox would
-///      eventually overlap the next line and swallow it, producing
-///      character-scrambled output.
+///   4. Cluster into lines by distance to the first baseline of the line,
+///      with a tolerance of `LINE_CLUSTER_TOLERANCE · font_size`. Comparing
+///      with the previous char instead would chain two lines together
+///      wherever another column has baselines in between, and scramble them.
 ///   5. Within each line, sort by along-line (`x_proj`) ascending (LTR).
 ///      RTL reversal happens later in `ordered_chars_for_span` once the
 ///      script is known.
@@ -199,43 +175,24 @@ fn order_horizontal_chars_by_line<'a>(chars: &[&'a RawChar]) -> Vec<&'a RawChar>
             .then_with(|| a.0.partial_cmp(&b.0).unwrap_or(Ordering::Equal))
     });
 
-    // 4. Cluster into lines via pairwise gap comparison. Each comparison is
-    //    against the **previous** char only (obj0 ↔ obj1, mirroring the
-    //    pairwise scheme used by pdfminer.six), so no elastic range can
-    //    absorb an adjacent line.
-    //
-    //    After projection, same-line chars have y_proj values clustered
-    //    tightly around the baseline; between-line chars have a large gap.
+    // 4. Cluster into lines around the first baseline of each.
     let mut lines: Vec<Vec<(f32, f32, &RawChar)>> = Vec::new();
-    let mut cur: Vec<(f32, f32, &RawChar)> = Vec::new();
-    let mut prev_y: f32 = 0.0;
-    let mut prev_font: f32 = 0.0;
-
     for item in projected {
         let (_, yp, ch) = item;
-        let font = ch.font_size.max(1.0);
-
-        let same_line = if cur.is_empty() {
-            true
-        } else {
-            // Tolerance uses the **larger** font_size of the pair, so a
-            // tiny subscript next to a body-text char still joins.
-            let ref_font = font.max(prev_font);
-            let tol = ref_font * LINE_CLUSTER_TOLERANCE;
-            (prev_y - yp).abs() <= tol
-        };
-
-        if same_line {
-            cur.push(item);
-        } else {
-            lines.push(std::mem::take(&mut cur));
-            cur.push(item);
+        match lines.last_mut() {
+            Some(line)
+                if {
+                    // The larger font decides, so that a small subscript next to
+                    // body text still joins its line.
+                    let (_, first_y, first) = line[0];
+                    let font = ch.font_size.max(first.font_size).max(1.0);
+                    first_y - yp <= font * LINE_CLUSTER_TOLERANCE
+                } =>
+            {
+                line.push(item)
+            }
+            _ => lines.push(vec![item]),
         }
-        prev_y = yp;
-        prev_font = font;
-    }
-    if !cur.is_empty() {
-        lines.push(cur);
     }
 
     // 5. Within each line, sort by x_proj ascending (LTR). The skew-corrected
@@ -249,57 +206,4 @@ fn order_horizontal_chars_by_line<'a>(chars: &[&'a RawChar]) -> Vec<&'a RawChar>
         .into_iter()
         .flat_map(|line| line.into_iter().map(|(_, _, c)| c))
         .collect()
-}
-
-/// Cluster rotated-90°/-270° chars into vertical columns (CJK top-to-bottom
-/// with columns typically running right-to-left).
-///
-/// Mirror of the horizontal path with X/Y swapped: columns are clustered by
-/// pairwise X-gap comparison (no elastic range), within each column chars are
-/// ordered by descending `raw_y` so higher-on-page chars (y-up) come first.
-fn order_vertical_chars_by_column<'a>(chars: &[&'a RawChar]) -> Vec<&'a RawChar> {
-    if chars.is_empty() {
-        return Vec::new();
-    }
-
-    // Sort by X ascending (columns in left-to-right order on the page).
-    let mut by_x: Vec<&RawChar> = chars.to_vec();
-    by_x.sort_by(|a, b| a.raw_x.partial_cmp(&b.raw_x).unwrap_or(Ordering::Equal));
-
-    let mut columns: Vec<Vec<&RawChar>> = Vec::new();
-    let mut cur_col: Vec<&RawChar> = Vec::new();
-    let mut prev_x: f32 = 0.0;
-    let mut prev_font: f32 = 0.0;
-
-    for ch in by_x {
-        let font = ch.font_size.max(1.0);
-        let ch_x = ch.raw_x;
-
-        let same_col = if cur_col.is_empty() {
-            true
-        } else {
-            let ref_font = font.max(prev_font);
-            let tol = ref_font * LINE_CLUSTER_TOLERANCE;
-            (prev_x - ch_x).abs() <= tol
-        };
-
-        if same_col {
-            cur_col.push(ch);
-        } else {
-            columns.push(std::mem::take(&mut cur_col));
-            cur_col.push(ch);
-        }
-        prev_x = ch_x;
-        prev_font = font;
-    }
-    if !cur_col.is_empty() {
-        columns.push(cur_col);
-    }
-
-    for col in &mut columns {
-        // Descending raw_y so that higher-on-page chars (PDF y-up) come first.
-        col.sort_by(|a, b| b.raw_y.partial_cmp(&a.raw_y).unwrap_or(Ordering::Equal));
-    }
-
-    columns.into_iter().flatten().collect()
 }

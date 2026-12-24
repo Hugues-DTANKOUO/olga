@@ -1,18 +1,19 @@
 use std::collections::{BTreeMap, HashSet};
 
 use pdf_oxide::PdfDocument;
-use pdf_oxide::content::{Operator, parse_content_stream};
+use pdf_oxide::content::Operator;
 use pdf_oxide::extractors::{ImageData, PdfImage};
 use pdf_oxide::object::Object;
 use pdf_oxide::object::ObjectRef;
 
 use crate::error::{Warning, WarningKind};
 
+use super::forms::{FormWalk, page_operators};
 use super::marked_content::{
     MarkedContentContext, active_marked_content_artifact, active_marked_content_mcid,
     build_marked_content_context, describe_artifact_kind, marked_content_context_for_tag,
 };
-use super::resources::{load_page_resources, resolve_named_xobject, resolve_object};
+use super::resources::resolve_named_xobject;
 use super::tagged::{
     ImageAltBinding, ImageAltTextResolution, TaggedImageAppearance, TaggedPageContext,
     bind_alt_text_to_image_appearances,
@@ -136,92 +137,40 @@ pub(super) fn convert_images(
     raw_images
 }
 
+const SCAN_PURPOSE: &str = "scanning tagged image appearances";
+
 pub(super) fn scan_page_image_appearances(
-    doc: &mut PdfDocument,
-    page_idx: usize,
+    doc: &PdfDocument,
+    page: u32,
+    resources: &Object,
     warnings: &mut Vec<Warning>,
 ) -> Option<Vec<TaggedImageAppearance>> {
-    let page_num = page_idx as u32;
-    let resources = match load_page_resources(doc, page_idx) {
-        Ok(resources) => resources,
-        Err(err) => {
-            warnings.push(Warning {
-                kind: WarningKind::PartialExtraction,
-                message: format!(
-                    "Failed to resolve page resources while scanning tagged image appearances: {}",
-                    err
-                ),
-                page: Some(page_num),
-            });
-            return None;
-        }
-    };
-
-    let content_data = match doc.get_page_content_data(page_idx) {
-        Ok(content_data) => content_data,
-        Err(err) => {
-            warnings.push(Warning {
-                kind: WarningKind::PartialExtraction,
-                message: format!(
-                    "Failed to read page content while scanning tagged image appearances: {}",
-                    err
-                ),
-                page: Some(page_num),
-            });
-            return None;
-        }
-    };
-
-    let operators = match parse_content_stream(&content_data) {
-        Ok(operators) => operators,
-        Err(err) => {
-            warnings.push(Warning {
-                kind: WarningKind::PartialExtraction,
-                message: format!(
-                    "Failed to parse page content while scanning tagged image appearances: {}",
-                    err
-                ),
-                page: Some(page_num),
-            });
-            return None;
-        }
-    };
-
-    let mut state = ImageAppearanceScanState::new(page_num, warnings);
-    collect_image_appearances_from_operators(doc, &operators, &resources, &mut state);
+    let operators = page_operators(doc, page, SCAN_PURPOSE, warnings)?;
+    let mut state = ImageAppearanceScanState::new(page, warnings);
+    collect_image_appearances_from_operators(doc, &operators, resources, &mut state);
     Some(state.appearances)
 }
 
 struct ImageAppearanceScanState<'a> {
-    xobject_stack: Vec<ObjectRef>,
+    forms: FormWalk,
     marked_content_stack: Vec<MarkedContentContext>,
     appearances: Vec<TaggedImageAppearance>,
     warnings: &'a mut Vec<Warning>,
-    page_num: u32,
 }
 
 impl<'a> ImageAppearanceScanState<'a> {
-    fn new(page_num: u32, warnings: &'a mut Vec<Warning>) -> Self {
+    fn new(page: u32, warnings: &'a mut Vec<Warning>) -> Self {
         Self {
-            xobject_stack: Vec::new(),
+            forms: FormWalk::new(SCAN_PURPOSE, page),
             marked_content_stack: Vec::new(),
             appearances: Vec::new(),
             warnings,
-            page_num,
         }
-    }
-
-    fn warn(&mut self, message: String) {
-        self.warnings.push(Warning {
-            kind: WarningKind::PartialExtraction,
-            message,
-            page: Some(self.page_num),
-        });
     }
 }
 
 fn collect_image_appearances_from_operators(
-    doc: &mut PdfDocument,
+    doc: &PdfDocument,
     operators: &[Operator],
     resources: &Object,
     state: &mut ImageAppearanceScanState<'_>,
@@ -291,64 +240,21 @@ fn collect_image_appearances_from_operators(
 }
 
 fn scan_form_xobject_image_appearances(
-    doc: &mut PdfDocument,
+    doc: &PdfDocument,
     xobject: &Object,
     xobject_ref: Option<ObjectRef>,
     parent_resources: &Object,
     state: &mut ImageAppearanceScanState<'_>,
 ) {
-    if let Some(xobject_ref) = xobject_ref {
-        if state.xobject_stack.contains(&xobject_ref) {
-            return;
-        }
-        state.xobject_stack.push(xobject_ref);
-    }
-
-    let Some(xobject_dict) = xobject.as_dict() else {
-        if xobject_ref.is_some() {
-            let _ = state.xobject_stack.pop();
-        }
+    let Some(form) = state
+        .forms
+        .enter(doc, xobject, xobject_ref, parent_resources, state.warnings)
+    else {
         return;
     };
 
-    let form_resources = xobject_dict
-        .get("Resources")
-        .and_then(|resources| resolve_object(doc, resources))
-        .unwrap_or_else(|| parent_resources.clone());
-
-    let stream_data = match xobject.decode_stream_data() {
-        Ok(stream_data) => stream_data,
-        Err(err) => {
-            state.warn(format!(
-                "Failed to decode Form XObject stream while scanning tagged image appearances: {}",
-                err
-            ));
-            if xobject_ref.is_some() {
-                let _ = state.xobject_stack.pop();
-            }
-            return;
-        }
-    };
-
-    let operators = match parse_content_stream(&stream_data) {
-        Ok(operators) => operators,
-        Err(err) => {
-            state.warn(format!(
-                "Failed to parse Form XObject content while scanning tagged image appearances: {}",
-                err
-            ));
-            if xobject_ref.is_some() {
-                let _ = state.xobject_stack.pop();
-            }
-            return;
-        }
-    };
-
     let parent_marked_content_stack = state.marked_content_stack.clone();
-    collect_image_appearances_from_operators(doc, &operators, &form_resources, state);
+    collect_image_appearances_from_operators(doc, &form.operators, &form.resources, state);
     state.marked_content_stack = parent_marked_content_stack;
-
-    if xobject_ref.is_some() {
-        let _ = state.xobject_stack.pop();
-    }
+    state.forms.leave();
 }

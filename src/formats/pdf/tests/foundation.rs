@@ -1,4 +1,5 @@
 use super::*;
+use pdf_oxide::PdfDocument;
 
 #[test]
 fn decoder_name_and_extensions() {
@@ -34,10 +35,10 @@ fn image_format_from_image_data() {
 #[test]
 fn extract_declared_document_language_prefers_catalog_lang() {
     let data = build_pdf_with_catalog_lang("fr-CA");
-    let mut doc = PdfDocument::from_bytes(data).unwrap();
+    let doc = PdfDocument::from_bytes(data).unwrap();
     let mut warnings = Vec::new();
 
-    let lang = extract_declared_document_language(&mut doc, &mut warnings);
+    let lang = extract_declared_document_language(&doc, &mut warnings);
     assert_eq!(lang, Some("fr-CA".to_string()));
     assert!(warnings.is_empty());
 }

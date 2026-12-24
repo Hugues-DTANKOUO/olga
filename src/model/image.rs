@@ -7,6 +7,8 @@
 //! the underlying bytes to consumers through
 //! [`crate::api::Document::images`] and [`crate::api::Page::images`].
 
+use std::sync::Arc;
+
 use crate::model::geometry::BoundingBox;
 use crate::model::primitives::ImageFormat;
 
@@ -22,8 +24,9 @@ pub struct ExtractedImage {
     pub bbox: BoundingBox,
     /// Image format, inferred from the source container or magic bytes.
     pub format: ImageFormat,
-    /// Raw image bytes, ready to be written to disk or re-encoded.
-    pub data: Vec<u8>,
+    /// Raw image bytes, ready to be written to disk or re-encoded. Shared: an
+    /// image used many times is held once.
+    pub data: Arc<[u8]>,
     /// Alt text when the source document provides one (tagged PDF / DOCX
     /// description / HTML `alt` attribute).
     pub alt_text: Option<String>,

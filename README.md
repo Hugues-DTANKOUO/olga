@@ -139,7 +139,37 @@ content** than a hand-routed best-of-breed pipeline.
 - **Configurable editorial policies.** Today's conventions (`#ERR:`
   prefix for Excel errors, lowercase booleans, escaped intra-cell
   newlines, hidden-sheet inclusion) are fixed by design. Flags to
-  toggle them are on the roadmap, not in 0.1.
+  toggle them are on the roadmap.
+
+## Compressing PDFs
+
+Most of the weight of a scanned PDF is a photograph of white paper.
+`compress` stores the same document in less room:
+
+```python
+data, report = olgadoc.compress_pdf(open("scan.pdf", "rb").read())
+print(report["original_size"], "→", report["compressed_size"])
+```
+
+- **Scanned pages** are split into ink, colours and paper. The text keeps
+  its scanned shapes at up to 300 dpi: nothing is recognized, retyped or
+  substituted. Only the pixels on the edge of a letter that the scan
+  leaves undecided are settled, on the side that makes the edge smooth.
+- **Photographs** get the resolution their size on the page calls for.
+- **Text, fonts, links, forms and tags** are kept, and coded more tightly.
+
+Each layered page is compared with the scan before it is accepted, and
+the result is read back before it is returned. Signed documents come back
+untouched, encrypted ones are refused. It is deterministic, offline, and
+pure Rust. Three levels: `lossless`, `balanced` (default), `small`. With
+`target_size`, only as many pages as needed lose detail.
+
+It works on the thread that calls it and never starts others on its own.
+`threads=4` compresses four images at once; the bytes are the same.
+
+On one thread of an Apple M4 Pro, a page scanned at 300 dpi takes
+**30 to 40 ms**, and 40 to 50 ms with a target size (64 pages, 49 MB of
+scans).
 
 ## CLI
 
@@ -149,6 +179,7 @@ olga report.pdf --format markdown      # or Markdown / plain text
 olga inspect report.pdf                # metadata, page count, health report
 olga search  report.pdf "revenue"      # case-insensitive full-text search
 olga pages   report.pdf --page 3       # one specific page
+olga compress scan.pdf --target-size 4MB  # same document, fewer bytes
 ```
 
 `olga --help` and `olga <subcommand> --help` list every flag.

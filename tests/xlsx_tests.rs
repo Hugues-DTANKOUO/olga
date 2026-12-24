@@ -9,3 +9,5 @@ mod support;
 mod foundation;
 #[path = "xlsx/raw_path.rs"]
 mod raw_path;
+#[path = "xlsx/real_world.rs"]
+mod real_world;

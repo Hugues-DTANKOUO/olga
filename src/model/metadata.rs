@@ -61,21 +61,16 @@ pub struct DocumentMetadata {
     /// empty or rely on reconstructed/synthetic positioning at the Primitive
     /// layer.
     pub page_dimensions: Vec<PageDimensions>,
-    /// Whether the document is encrypted.
+    /// Whether the document is encrypted. One that needs a password to be
+    /// read cannot be opened at all.
     pub encrypted: bool,
-    /// Whether text extraction is allowed (relevant for encrypted PDFs).
+    /// Whether the author of an encrypted PDF allows its text to be copied.
+    /// Reported for the caller to honour; Olga reads the document either way.
     pub text_extraction_allowed: bool,
     /// File size in bytes.
     pub file_size: u64,
     /// Document title (from metadata, if available).
     pub title: Option<String>,
-}
-
-impl DocumentMetadata {
-    /// Returns `true` if the document can be processed by Olga.
-    pub fn is_processable(&self) -> bool {
-        !self.encrypted || self.text_extraction_allowed
-    }
 }
 
 impl fmt::Display for DocumentMetadata {

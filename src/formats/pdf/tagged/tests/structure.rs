@@ -8,10 +8,18 @@ fn tagged_context_registers_section_nodes_and_boundaries() {
         .insert("Title".to_string(), Object::String(b"Overview".to_vec()));
 
     let mut heading = StructElem::new(StructType::H1);
-    heading.add_child(StructChild::MarkedContentRef { mcid: 61, page: 0 });
+    heading.add_child(StructChild::MarkedContentRef {
+        mcid: 61,
+        page: 0,
+        scope: pdf_oxide::structure::McidScope::Page(0),
+    });
 
     let mut paragraph = StructElem::new(StructType::P);
-    paragraph.add_child(StructChild::MarkedContentRef { mcid: 62, page: 0 });
+    paragraph.add_child(StructChild::MarkedContentRef {
+        mcid: 62,
+        page: 0,
+        scope: pdf_oxide::structure::McidScope::Page(0),
+    });
 
     section.add_child(StructChild::StructElem(Box::new(heading)));
     section.add_child(StructChild::StructElem(Box::new(paragraph)));
@@ -21,10 +29,8 @@ fn tagged_context_registers_section_nodes_and_boundaries() {
 
     let (context, summary) = build_tagged_pdf_context(&tree, true);
     assert_eq!(summary.object_ref_count, 0);
-    assert_eq!(context.semantic_node_count(), 3);
 
     let page = context.page_context(0).unwrap();
-    assert_eq!(page.semantic_node_ids.len(), 3);
 
     let tagged = apply_tagged_structure_to_text_spans(
         vec![
@@ -47,24 +53,26 @@ fn tagged_context_registers_section_nodes_and_boundaries() {
 }
 
 #[test]
-fn tagged_context_captures_object_refs_in_semantic_graph() {
+fn tagged_context_counts_object_refs() {
     let mut figure = StructElem::new(StructType::Figure);
     figure.add_child(StructChild::ObjectRef(42, 0));
 
     let mut tree = StructTreeRoot::new();
     tree.add_root_element(figure);
 
-    let (context, summary) = build_tagged_pdf_context(&tree, true);
+    let (_, summary) = build_tagged_pdf_context(&tree, true);
     assert_eq!(summary.object_ref_count, 1);
-    assert_eq!(context.semantic_node_count(), 1);
-    assert_eq!(context.semantic_nodes[0].object_refs, vec![(42, 0)]);
 }
 
 #[test]
 fn tagged_context_extracts_expanded_text_hint() {
     let mut paragraph = StructElem::new(StructType::P);
     paragraph.expansion = Some("Portable Document Format".to_string());
-    paragraph.add_child(StructChild::MarkedContentRef { mcid: 51, page: 0 });
+    paragraph.add_child(StructChild::MarkedContentRef {
+        mcid: 51,
+        page: 0,
+        scope: pdf_oxide::structure::McidScope::Page(0),
+    });
 
     let mut tree = StructTreeRoot::new();
     tree.add_root_element(paragraph);

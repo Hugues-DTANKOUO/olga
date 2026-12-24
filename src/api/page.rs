@@ -90,7 +90,8 @@ impl Page {
 
     /// Tables that cover this page.
     ///
-    /// A cross-page table appears in the list of every page it spans.
+    /// A table that crosses pages appears, whole, in the list of every page it
+    /// spans: adding up the counts of all pages counts it more than once.
     pub fn tables(&self) -> Vec<Table> {
         self.inner.page_tables(self.index)
     }

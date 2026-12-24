@@ -32,6 +32,9 @@ use self::schema::{render_pages, render_source};
 
 /// Render a [`StructureResult`] as a JSON [`Value`].
 ///
+/// Page numbers in it start at 0, in elements, element ids, pages and warnings
+/// alike, unlike the 1-based numbers of [`crate::api`].
+///
 /// The returned value can be serialized with `serde_json::to_string_pretty()`
 /// or `serde_json::to_string()` depending on whether pretty-printing is desired.
 pub fn render(result: &StructureResult) -> Value {
@@ -40,10 +43,13 @@ pub fn render(result: &StructureResult) -> Value {
     let source = render_source(&result.metadata);
     let pages = render_pages(&result.metadata);
 
+    // Page headers and footers are kept out of the flow of the document and
+    // come after it.
     let elements: Vec<Value> = result
         .root
         .children
         .iter()
+        .chain(&result.artifacts)
         .map(|child| render_node(child, &mut counter))
         .collect();
 

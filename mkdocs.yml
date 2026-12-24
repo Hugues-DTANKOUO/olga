@@ -85,6 +85,7 @@ nav:
       - Document: api/document.md
       - Page: api/page.md
       - Processability: api/processability.md
+      - Compression: api/compression.md
       - Payloads: api/payloads.md
       - JSON tree: api/json_tree.md
   - Examples:

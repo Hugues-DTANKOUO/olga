@@ -1,76 +1,25 @@
 use pdf_oxide::PdfDocument;
-use pdf_oxide::content::{Matrix, Operator, parse_content_stream};
-use pdf_oxide::object::{Object, ObjectRef};
+use pdf_oxide::content::{Matrix, Operator};
+use pdf_oxide::object::ObjectRef;
 
+use super::super::forms::page_operators;
 use super::super::marked_content::{
     active_marked_content_artifact, build_marked_content_context, marked_content_context_for_tag,
 };
-use super::super::resources::{load_page_resources, resolve_named_xobject, resolve_object};
+use super::super::resources::resolve_named_xobject;
 use super::classify::build_artifact_path_candidate;
 use super::geometry::{extract_form_xobject_matrix, transform_pdf_point, transform_pdf_rect};
 use super::*;
 
 pub(super) fn scan_page_artifact_paths(
-    doc: &mut PdfDocument,
-    page_idx: usize,
+    doc: &PdfDocument,
+    page: u32,
+    resources: &Object,
     warnings: &mut Vec<Warning>,
-    cached_resources: Option<&Object>,
 ) -> Option<Vec<ArtifactPathCandidate>> {
-    let page_num = page_idx as u32;
-    let owned_resources;
-    let resources = match cached_resources {
-        Some(r) => r.clone(),
-        None => {
-            owned_resources = match load_page_resources(doc, page_idx) {
-                Ok(resources) => resources,
-                Err(err) => {
-                    warnings.push(Warning {
-                        kind: WarningKind::PartialExtraction,
-                        message: format!(
-                            "Failed to resolve page resources while scanning PDF vector artifacts: {}",
-                            err
-                        ),
-                        page: Some(page_num),
-                    });
-                    return None;
-                }
-            };
-            owned_resources
-        }
-    };
-
-    let content_data = match doc.get_page_content_data(page_idx) {
-        Ok(content_data) => content_data,
-        Err(err) => {
-            warnings.push(Warning {
-                kind: WarningKind::PartialExtraction,
-                message: format!(
-                    "Failed to read page content while scanning PDF vector artifacts: {}",
-                    err
-                ),
-                page: Some(page_num),
-            });
-            return None;
-        }
-    };
-
-    let operators = match parse_content_stream(&content_data) {
-        Ok(operators) => operators,
-        Err(err) => {
-            warnings.push(Warning {
-                kind: WarningKind::PartialExtraction,
-                message: format!(
-                    "Failed to parse page content while scanning PDF vector artifacts: {}",
-                    err
-                ),
-                page: Some(page_num),
-            });
-            return None;
-        }
-    };
-
-    let mut state = PathArtifactScanState::new(page_num, warnings);
-    collect_artifact_paths_from_operators(doc, &operators, &resources, &mut state);
+    let operators = page_operators(doc, page, SCAN_PURPOSE, warnings)?;
+    let mut state = PathArtifactScanState::new(page, warnings);
+    collect_artifact_paths_from_operators(doc, &operators, resources, &mut state);
     if !state.unsupported_artifact_counts.is_empty() {
         let total = state
             .unsupported_artifact_counts
@@ -120,7 +69,7 @@ pub(in crate::formats::pdf) fn finalize_artifact_path_candidate(
 }
 
 fn collect_artifact_paths_from_operators(
-    doc: &mut PdfDocument,
+    doc: &PdfDocument,
     operators: &[Operator],
     resources: &Object,
     state: &mut PathArtifactScanState<'_>,
@@ -289,59 +238,21 @@ fn collect_artifact_paths_from_operators(
 }
 
 fn scan_form_xobject_artifact_paths(
-    doc: &mut PdfDocument,
+    doc: &PdfDocument,
     xobject: &Object,
     xobject_ref: Option<ObjectRef>,
     parent_resources: &Object,
     state: &mut PathArtifactScanState<'_>,
 ) {
-    if let Some(xobject_ref) = xobject_ref {
-        if state.xobject_stack.contains(&xobject_ref) {
-            return;
-        }
-        state.xobject_stack.push(xobject_ref);
-    }
-
-    let Some(xobject_dict) = xobject.as_dict() else {
-        if xobject_ref.is_some() {
-            let _ = state.xobject_stack.pop();
-        }
+    let Some(form) = state
+        .forms
+        .enter(doc, xobject, xobject_ref, parent_resources, state.warnings)
+    else {
         return;
     };
-
-    let form_resources = xobject_dict
-        .get("Resources")
-        .and_then(|resources| resolve_object(doc, resources))
-        .unwrap_or_else(|| parent_resources.clone());
-    let form_matrix = extract_form_xobject_matrix(xobject_dict);
-
-    let stream_data = match xobject.decode_stream_data() {
-        Ok(stream_data) => stream_data,
-        Err(err) => {
-            state.warn(format!(
-                "Failed to decode Form XObject stream while scanning PDF vector artifacts: {}",
-                err
-            ));
-            if xobject_ref.is_some() {
-                let _ = state.xobject_stack.pop();
-            }
-            return;
-        }
-    };
-
-    let operators = match parse_content_stream(&stream_data) {
-        Ok(operators) => operators,
-        Err(err) => {
-            state.warn(format!(
-                "Failed to parse Form XObject content while scanning PDF vector artifacts: {}",
-                err
-            ));
-            if xobject_ref.is_some() {
-                let _ = state.xobject_stack.pop();
-            }
-            return;
-        }
-    };
+    let form_matrix = xobject
+        .as_dict()
+        .map_or_else(Matrix::identity, extract_form_xobject_matrix);
 
     let parent_marked_content_stack = state.marked_content_stack.clone();
     state.graphics_state_stack.save();
@@ -351,13 +262,10 @@ fn scan_form_xobject_artifact_paths(
         graphics_state.ctm = form_matrix.multiply(&graphics_state.ctm);
     }
 
-    collect_artifact_paths_from_operators(doc, &operators, &form_resources, state);
+    collect_artifact_paths_from_operators(doc, &form.operators, &form.resources, state);
 
     state.current_path.clear();
     state.graphics_state_stack.restore();
     state.marked_content_stack = parent_marked_content_stack;
-
-    if xobject_ref.is_some() {
-        let _ = state.xobject_stack.pop();
-    }
+    state.forms.leave();
 }

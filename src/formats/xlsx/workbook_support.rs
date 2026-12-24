@@ -1,12 +1,13 @@
 use std::collections::HashMap;
-use std::io::{Cursor, Read};
 
 use quick_xml::events::Event;
 use quick_xml::reader::Reader as XmlReader;
 use unicode_normalization::UnicodeNormalization;
 
-use crate::error::{IdpError, IdpResult, Warning, WarningKind};
-use crate::formats::xml_utils::{attr_value, local_name, resolve_predefined_entity};
+use crate::formats::package::decode_xml;
+use crate::formats::xml_utils::{attr_value, local_name};
+
+use super::rich_text::RichText;
 
 use super::number_format::{CellNumberFormat, parse_excel_number_format};
 
@@ -77,87 +78,51 @@ impl WorkbookStyleProfile {
     }
 }
 
-pub(crate) fn load_shared_strings(
-    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
-) -> IdpResult<Vec<String>> {
-    let mut entry = match archive.by_name("xl/sharedStrings.xml") {
-        Ok(entry) => entry,
-        Err(zip::result::ZipError::FileNotFound) => return Ok(Vec::new()),
-        Err(err) => {
-            return Err(IdpError::Decode {
-                context: "xlsx shared strings".to_string(),
-                message: err.to_string(),
-            });
-        }
-    };
-
-    let mut xml = Vec::with_capacity(entry.size() as usize);
-    entry
-        .read_to_end(&mut xml)
-        .map_err(|err| IdpError::Decode {
-            context: "xlsx shared strings".to_string(),
-            message: format!("Failed to read xl/sharedStrings.xml: {err}"),
-        })?;
-
-    let mut reader = XmlReader::from_reader(xml.as_slice());
+/// Cells address this table by position, so every `<si>` must take a slot,
+/// including the self-closing form of an empty string.
+pub(crate) fn parse_shared_strings(
+    xml: &[u8],
+    strings: &mut Vec<String>,
+) -> Result<(), quick_xml::Error> {
+    let xml = decode_xml(xml);
+    let mut reader = XmlReader::from_str(&xml);
     reader.config_mut().trim_text(false);
     let mut buf = Vec::new();
-    let mut strings = Vec::new();
-    let mut in_si = false;
-    let mut current = String::new();
+    let mut item = RichText::default();
 
     loop {
-        match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(ref e)) if local_name(e.name().as_ref()) == b"si" => {
-                in_si = true;
-                current.clear();
+        match reader.read_event_into(&mut buf)? {
+            Event::Empty(ref e) if local_name(e.name()) == "si" => strings.push(String::new()),
+            Event::Start(ref e) => item.start(local_name(e.name())),
+            Event::Text(ref e) => item.text(e),
+            Event::CData(ref e) => item.text(e),
+            Event::GeneralRef(ref e) => item.reference(e),
+            Event::End(ref e) if local_name(e.name()) == "si" => {
+                strings.push(item.take().nfc().collect());
             }
-            Ok(Event::Text(ref e)) if in_si => {
-                current.push_str(&String::from_utf8_lossy(e.as_ref()));
-            }
-            Ok(Event::GeneralRef(ref e)) if in_si => {
-                let ch = if let Ok(Some(c)) = e.resolve_char_ref() {
-                    Some(c)
-                } else {
-                    let name = String::from_utf8_lossy(e.as_ref());
-                    resolve_predefined_entity(&name)
-                };
-                if let Some(c) = ch {
-                    current.push(c);
-                }
-            }
-            Ok(Event::End(ref e)) if local_name(e.name().as_ref()) == b"si" => {
-                strings.push(current.nfc().collect());
-                current.clear();
-                in_si = false;
-            }
-            Ok(Event::Eof) => break,
-            Err(err) => {
-                return Err(IdpError::Decode {
-                    context: "xlsx shared strings".to_string(),
-                    message: format!("Failed to parse xl/sharedStrings.xml: {err}"),
-                });
-            }
+            Event::End(ref e) => item.end(local_name(e.name())),
+            Event::Eof => break,
             _ => {}
         }
         buf.clear();
     }
 
-    Ok(strings)
+    Ok(())
 }
 
 pub(crate) fn parse_workbook_date_1904(xml: &[u8]) -> bool {
-    let mut reader = XmlReader::from_reader(xml);
+    let xml = decode_xml(xml);
+    let mut reader = XmlReader::from_str(&xml);
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Empty(ref e)) | Ok(Event::Start(ref e))
-                if local_name(e.name().as_ref()) == b"workbookPr" =>
+                if local_name(e.name()) == "workbookPr" =>
             {
                 for attr in e.attributes().flatten() {
-                    if local_name(attr.key.as_ref()) == b"date1904" {
+                    if local_name(attr.key) == "date1904" {
                         return parse_xml_bool(&attr_value(&attr));
                     }
                 }
@@ -173,43 +138,9 @@ pub(crate) fn parse_workbook_date_1904(xml: &[u8]) -> bool {
     false
 }
 
-pub(crate) fn load_workbook_style_profile(
-    archive: &mut zip::ZipArchive<Cursor<&[u8]>>,
-    warnings: &mut Vec<Warning>,
-) -> IdpResult<WorkbookStyleProfile> {
-    let mut entry = match archive.by_name("xl/styles.xml") {
-        Ok(entry) => entry,
-        Err(zip::result::ZipError::FileNotFound) => return Ok(WorkbookStyleProfile::default()),
-        Err(err) => {
-            return Err(IdpError::Decode {
-                context: "xlsx styles".to_string(),
-                message: err.to_string(),
-            });
-        }
-    };
-    let mut xml = Vec::with_capacity(entry.size() as usize);
-    entry
-        .read_to_end(&mut xml)
-        .map_err(|err| IdpError::Decode {
-            context: "xlsx styles".to_string(),
-            message: format!("Failed to read xl/styles.xml: {err}"),
-        })?;
-
-    parse_style_profile(&xml).map_err(|err| {
-        warnings.push(Warning {
-            kind: WarningKind::MalformedContent,
-            message: format!("Failed to parse xl/styles.xml: {err}"),
-            page: None,
-        });
-        IdpError::Decode {
-            context: "xlsx styles".to_string(),
-            message: err.to_string(),
-        }
-    })
-}
-
 pub(crate) fn parse_style_profile(xml: &[u8]) -> Result<WorkbookStyleProfile, quick_xml::Error> {
-    let mut reader = XmlReader::from_reader(xml);
+    let xml = decode_xml(xml);
+    let mut reader = XmlReader::from_str(&xml);
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
     let mut profile = WorkbookStyleProfile::default();
@@ -218,28 +149,22 @@ pub(crate) fn parse_style_profile(xml: &[u8]) -> Result<WorkbookStyleProfile, qu
 
     loop {
         match reader.read_event_into(&mut buf)? {
-            Event::Start(ref e) if local_name(e.name().as_ref()) == b"cellXfs" => {
+            Event::Start(ref e) if local_name(e.name()) == "cellXfs" => {
                 in_cell_xfs = true;
                 profile.formats.clear();
                 profile.format_codes.clear();
             }
-            Event::End(ref e) if local_name(e.name().as_ref()) == b"cellXfs" => {
+            Event::End(ref e) if local_name(e.name()) == "cellXfs" => {
                 in_cell_xfs = false;
             }
-            Event::Empty(ref e) | Event::Start(ref e)
-                if local_name(e.name().as_ref()) == b"numFmt" =>
-            {
+            Event::Empty(ref e) | Event::Start(ref e) if local_name(e.name()) == "numFmt" => {
                 let mut num_fmt_id = None;
                 let mut format_code = None;
                 for attr in e.attributes().flatten() {
-                    match local_name(attr.key.as_ref()).as_slice() {
-                        b"numFmtId" => num_fmt_id = attr_value(&attr).parse::<u32>().ok(),
-                        b"formatCode" => {
-                            // formatCode commonly contains XML-escaped quoted
-                            // literals (e.g. `&quot;$&quot;#,##0`). Decode the
-                            // five predefined entities so the format-code
-                            // parser sees the canonical Excel form.
-                            format_code = Some(unescape_xml_entities(&attr_value(&attr)));
+                    match local_name(attr.key) {
+                        "numFmtId" => num_fmt_id = attr_value(&attr).parse::<u32>().ok(),
+                        "formatCode" => {
+                            format_code = Some(attr_value(&attr));
                         }
                         _ => {}
                     }
@@ -249,12 +174,12 @@ pub(crate) fn parse_style_profile(xml: &[u8]) -> Result<WorkbookStyleProfile, qu
                 }
             }
             Event::Empty(ref e) | Event::Start(ref e)
-                if in_cell_xfs && local_name(e.name().as_ref()) == b"xf" =>
+                if in_cell_xfs && local_name(e.name()) == "xf" =>
             {
                 let num_fmt_id = e
                     .attributes()
                     .flatten()
-                    .find(|attr| local_name(attr.key.as_ref()) == b"numFmtId")
+                    .find(|attr| local_name(attr.key) == "numFmtId")
                     .and_then(|attr| attr_value(&attr).parse::<u32>().ok());
                 let format = resolve_num_fmt(num_fmt_id, &custom_num_formats);
                 let format_code = resolve_num_fmt_code(num_fmt_id, &custom_num_formats);
@@ -314,10 +239,10 @@ fn resolve_num_fmt_code(num_fmt_id: Option<u32>, custom: &HashMap<u32, String>) 
 /// because they are the only ids that are *implicit* — not declared in
 /// `<numFmts>`.
 ///
-/// IDs not listed here (5-8, 23-36, 41-44) are reserved in ECMA-376 and
-/// have no portable canonical representation — authoring tools re-export
-/// them as custom numFmts when used. We classify as `Default` rather than
-/// guess.
+/// IDs 5-8 and 41-44 are the currency and accounting formats; the spec leaves
+/// their symbol to the locale and Excel writes the ids without a declaration.
+/// IDs not listed here (23-36 and above 49) depend on the locale entirely and
+/// classify as `Default` rather than guess.
 fn builtin_num_fmt_code(id: u32) -> Option<&'static str> {
     match id {
         0 => Some("General"),
@@ -325,6 +250,10 @@ fn builtin_num_fmt_code(id: u32) -> Option<&'static str> {
         2 => Some("0.00"),
         3 => Some("#,##0"),
         4 => Some("#,##0.00"),
+        5 => Some(r##""$"#,##0_);\("$"#,##0\)"##),
+        6 => Some(r##""$"#,##0_);[Red]\("$"#,##0\)"##),
+        7 => Some(r##""$"#,##0.00_);\("$"#,##0.00\)"##),
+        8 => Some(r##""$"#,##0.00_);[Red]\("$"#,##0.00\)"##),
         9 => Some("0%"),
         10 => Some("0.00%"),
         11 => Some("0.00E+00"),
@@ -343,6 +272,10 @@ fn builtin_num_fmt_code(id: u32) -> Option<&'static str> {
         38 => Some("#,##0 ;[Red](#,##0)"),
         39 => Some("#,##0.00;(#,##0.00)"),
         40 => Some("#,##0.00;[Red](#,##0.00)"),
+        41 => Some(r##"_(* #,##0_);_(* \(#,##0\);_(* "-"_);_(@_)"##),
+        42 => Some(r##"_("$"* #,##0_);_("$"* \(#,##0\);_("$"* "-"_);_(@_)"##),
+        43 => Some(r##"_(* #,##0.00_);_(* \(#,##0.00\);_(* "-"??_);_(@_)"##),
+        44 => Some(r##"_("$"* #,##0.00_);_("$"* \(#,##0.00\);_("$"* "-"??_);_(@_)"##),
         45 => Some("mm:ss"),
         46 => Some("[h]:mm:ss"),
         47 => Some("mmss.0"),
@@ -356,36 +289,40 @@ fn parse_xml_bool(value: &str) -> bool {
     matches!(value, "1" | "true" | "TRUE" | "True")
 }
 
-/// Decode the five XML predefined entities (`&amp;`, `&lt;`, `&gt;`,
-/// `&apos;`, `&quot;`) in-place. quick-xml's raw attribute value keeps
-/// them as-is, but a format-code parser needs the canonical characters
-/// (especially `&quot;` → `"` for quoted currency literals).
-fn unescape_xml_entities(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'&'
-            && let Some(semi) = bytes[i + 1..].iter().position(|&b| b == b';')
-        {
-            let name = &input[i + 1..i + 1 + semi];
-            if let Some(ch) = resolve_predefined_entity(name) {
-                out.push(ch);
-                i += semi + 2;
-                continue;
-            }
-        }
-        // Not a recognised entity — pass through as-is.
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::formats::xlsx::number_format::{FormatOptions, format_value};
+
+    #[test]
+    fn shared_strings_keep_their_index_and_only_their_text() {
+        let xml = r#"<?xml version="1.0"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <si><t>first</t></si>
+  <si/>
+  <si><t/></si>
+  <si>
+    <r><t xml:space="preserve">Prix </t></r>
+    <r><rPr><b/></rPr><t>&lt; 5 000</t></r>
+  </si>
+  <si><t>東京</t><rPh sb="0" eb="2"><t>トウキョウ</t></rPh><phoneticPr fontId="1"/></si>
+</sst>"#;
+        let mut strings = Vec::new();
+        parse_shared_strings(xml.as_bytes(), &mut strings).unwrap();
+        assert_eq!(strings, ["first", "", "", "Prix < 5 000", "東京"]);
+    }
+
+    #[test]
+    fn format_code_is_unescaped_exactly_once() {
+        // The literal text `&lt;` inside a format code is escaped as
+        // `&amp;lt;` in the attribute and must not collapse to `<`.
+        let xml = br#"<styleSheet>
+  <numFmts><numFmt numFmtId="164" formatCode="0&quot; &amp;lt; &quot;"/></numFmts>
+  <cellXfs><xf numFmtId="164"/></cellXfs>
+</styleSheet>"#;
+        let profile = parse_style_profile(xml).unwrap();
+        assert_eq!(profile.format_code_for_style(Some(0)), Some(r#"0" &lt; ""#));
+    }
 
     #[test]
     fn builtin_date_style_resolves_to_date() {
@@ -484,15 +421,33 @@ mod tests {
 
     #[test]
     fn reserved_builtin_ids_fall_through_to_default() {
-        // numFmtId 5-8 are reserved (currency-like) but have no portable
-        // canonical string; classify as Default.
+        // numFmtId 23-36 depend on the locale; classify as Default.
         let xml = br#"<?xml version="1.0"?>
 <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <cellXfs count="1">
-    <xf numFmtId="5"/>
+    <xf numFmtId="23"/>
   </cellXfs>
 </styleSheet>"#;
         let profile = parse_style_profile(xml).unwrap();
         assert_eq!(profile.format_for_style(Some(0)), CellNumberFormat::Default);
+    }
+
+    #[test]
+    fn builtin_currency_and_accounting_ids_have_codes() {
+        let cases = [
+            (5, 1234.5, "$1,235 "),
+            (6, -1234.5, "($1,235)"),
+            (7, 1234.5, "$1,234.50 "),
+            (8, -1234.5, "($1,234.50)"),
+            (41, -1234.0, " (1,234)"),
+            (42, 1234.0, " $1,234 "),
+            (43, 0.0, " -   "),
+            (44, 1234.5, " $1,234.50 "),
+        ];
+        for (id, value, expected) in cases {
+            let code = builtin_num_fmt_code(id).unwrap();
+            let shown = format_value(value, code, &FormatOptions::default());
+            assert_eq!(shown.text, expected, "numFmtId {id}");
+        }
     }
 }

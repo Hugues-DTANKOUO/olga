@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from olgadoc import (
     Chunk,
+    CompressionLevel,
+    CompressionReport,
     DocumentJson,
     ExtractedImage,
     FormatHint,
@@ -52,7 +54,7 @@ class Processability:
     carries native, extractable text, and how cleanly Olga can process
     it. It distinguishes *blockers* (issues that stop processing outright
     — most commonly ``EmptyContent`` on scanned PDFs that need OCR
-    upstream, plus ``Encrypted`` and ``DecodeFailed``) from
+    upstream, plus ``DecodeFailed``) from
     *degradations* (issues that still allow processing but reduce
     fidelity).
 
@@ -223,17 +225,18 @@ class Page:
         """
 
     def tables(self) -> list[Table]:
-        """Reconstructed tables whose first page is this one.
+        """Reconstructed tables that cover this page, each one whole.
 
-        Cross-page tables are anchored on their first page — inspect the
-        ``is_cross_page`` key to detect them.
+        A cross-page table is listed on every page it covers — inspect the
+        ``is_cross_page`` key to detect them. :meth:`Document.tables` lists
+        each table once.
 
         Returns:
             A list of :class:`Table` dicts.
         """
 
     def table_count(self) -> int:
-        """Number of tables anchored on this page.
+        """Number of tables that cover this page.
 
         Returns:
             Same as ``len(page.tables())``, without materialising the list.
@@ -333,7 +336,8 @@ class Document:
         """Shortcut for ``doc.processability().is_processable``.
 
         Returns:
-            ``True`` unless the document is encrypted or otherwise blocked.
+            ``True`` unless the document is blocked, as a scan without
+            native text is.
         """
 
     @property
@@ -496,6 +500,7 @@ class Document:
         Returns:
             A :class:`DocumentJson` payload carrying document metadata,
             per-page geometry, structural elements and any warnings.
+            Page numbers in it start at 0, unlike :attr:`Page.number`.
 
         Raises:
             OlgaError: If serialisation fails.
@@ -513,3 +518,41 @@ class Document:
         """
 
     def __repr__(self) -> str: ...
+
+# ---------------------------------------------------------------------------
+# Functions
+# ---------------------------------------------------------------------------
+
+def compress_pdf(
+    data: bytes,
+    *,
+    level: CompressionLevel = "balanced",
+    target_size: int | None = None,
+    threads: int = 1,
+) -> tuple[bytes, CompressionReport]:
+    """Store a PDF in less room, without visible loss.
+
+    Scanned pages are split into sharp text and light colours, photographs
+    get the resolution their size on the page calls for, and everything else
+    is coded more tightly. Digitally signed documents come back unchanged.
+
+    Args:
+        data: The bytes of the document.
+        level: ``"lossless"`` keeps every pixel, ``"balanced"`` shows no
+            difference at reading size, ``"small"`` lightens photographs.
+        target_size: Lower the detail step by step until the document fits
+            in this many bytes, as far as it stays readable. The report's
+            ``target_met`` tells whether it was possible.
+        threads: Images processed at once. By default the work stays on the
+            calling thread; more is faster on long scans, and takes up to
+            about 100 MB of memory each. The result is the same, and no
+            process is ever started.
+
+    Returns:
+        The bytes of the compressed document and a
+        :class:`CompressionReport`.
+
+    Raises:
+        OlgaError: If the document is not a PDF, is encrypted, or is too
+            damaged to be rewritten safely.
+    """

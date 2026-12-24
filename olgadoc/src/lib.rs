@@ -28,6 +28,7 @@
 //! public class ships with full type stubs (`py.typed` + `olgadoc.pyi`).
 
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyRuntimeError};
@@ -35,6 +36,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 
 use olga::api;
+use olga::compress::{CompressOptions, CompressionLevel};
 use olga::error::IdpError;
 
 // ---------------------------------------------------------------------------
@@ -163,9 +165,6 @@ fn health_issue_dict<'py>(
 ) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     match issue {
-        api::HealthIssue::Encrypted => {
-            d.set_item("kind", "Encrypted")?;
-        }
         api::HealthIssue::EmptyContent => {
             d.set_item("kind", "EmptyContent")?;
         }
@@ -265,7 +264,7 @@ fn json_value_to_py(py: Python<'_>, value: &serde_json::Value) -> PyResult<Py<Py
 /// native, extractable text, and how cleanly Olga can process it. It
 /// distinguishes *blockers* (issues that stop processing outright — most
 /// commonly ``EmptyContent`` on scanned PDFs that need OCR upstream, plus
-/// ``Encrypted`` and ``DecodeFailed``) from *degradations* (issues that
+/// ``DecodeFailed``) from *degradations* (issues that
 /// still allow processing but reduce fidelity, like heuristic page
 /// boundaries or partial style resolution).
 ///
@@ -507,10 +506,11 @@ impl PyPage {
         self.inner.link_count()
     }
 
-    /// Reconstructed tables whose first page is this one.
+    /// Reconstructed tables that cover this page, each one whole.
     ///
-    /// Cross-page tables are anchored on their first page — check the
-    /// ``is_cross_page`` key to detect them.
+    /// A cross-page table is listed on every page it covers — check the
+    /// ``is_cross_page`` key to detect them. :meth:`Document.tables` lists
+    /// each table once.
     ///
     /// Returns:
     ///     A list of dicts carrying ``rows``, ``cols``, ``first_page``,
@@ -523,7 +523,7 @@ impl PyPage {
         Ok(list)
     }
 
-    /// Number of tables anchored on this page.
+    /// Number of tables that cover this page.
     ///
     /// Returns:
     ///     Same as ``len(page.tables())``, without materialising the list.
@@ -658,7 +658,8 @@ impl PyDocument {
     /// Shortcut for ``doc.processability().is_processable``.
     ///
     /// Returns:
-    ///     ``True`` unless the document is encrypted or otherwise blocked.
+    ///     ``True`` unless the document is blocked, as a scan without
+    ///     native text is.
     #[getter]
     fn is_processable(&self) -> bool {
         self.inner.is_processable()
@@ -943,6 +944,59 @@ fn parse_format_hint(s: &str) -> PyResult<api::Format> {
 }
 
 // ---------------------------------------------------------------------------
+// Compression
+// ---------------------------------------------------------------------------
+
+/// Store a PDF in less room, without visible loss.
+///
+/// Args:
+///     data: The bytes of the document.
+///     level: ``"lossless"``, ``"balanced"`` or ``"small"``.
+///     target_size: Lower the detail step by step until the document fits
+///         in this many bytes, as far as it stays readable.
+///     threads: Images processed at once. ``1`` starts no thread.
+///
+/// Returns:
+///     The bytes of the compressed document and a report of what was done.
+///
+/// Raises:
+///     OlgaError: If the document is not a PDF, is encrypted, or is too
+///         damaged to be rewritten safely.
+#[pyfunction]
+#[pyo3(signature = (data, *, level = "balanced", target_size = None, threads = 1))]
+fn compress_pdf<'py>(
+    py: Python<'py>,
+    data: &[u8],
+    level: &str,
+    target_size: Option<usize>,
+    threads: usize,
+) -> PyResult<(Bound<'py, PyBytes>, Py<PyAny>)> {
+    let level = match level {
+        "lossless" => CompressionLevel::Lossless,
+        "balanced" => CompressionLevel::Balanced,
+        "small" => CompressionLevel::Small,
+        other => {
+            return Err(OlgaError::new_err(format!(
+                "unknown level '{other}' (expected: lossless, balanced, small)"
+            )));
+        }
+    };
+    let mut options = CompressOptions::new(level);
+    options.target_size = target_size;
+    options.threads = NonZeroUsize::new(threads)
+        .ok_or_else(|| OlgaError::new_err("threads must be at least 1"))?;
+    let result = py
+        .detach(|| olga::compress::compress_pdf(data, &options))
+        .map_err(to_py_err)?;
+    let report =
+        serde_json::to_value(&result.report).map_err(|e| OlgaError::new_err(e.to_string()))?;
+    Ok((
+        PyBytes::new(py, &result.data),
+        json_value_to_py(py, &report)?,
+    ))
+}
+
+// ---------------------------------------------------------------------------
 // Module init
 // ---------------------------------------------------------------------------
 
@@ -953,5 +1007,6 @@ fn olgadoc(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyDocument>()?;
     m.add_class::<PyPage>()?;
     m.add_class::<PyProcessability>()?;
+    m.add_function(wrap_pyfunction!(compress_pdf, m)?)?;
     Ok(())
 }
