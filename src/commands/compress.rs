@@ -1,6 +1,7 @@
 //! `olga compress`
 
 use std::fs;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -18,6 +19,7 @@ pub fn compress(
     output: Option<&Path>,
     level: Level,
     target_size: Option<usize>,
+    threads: NonZeroUsize,
 ) -> Result<Value, Box<dyn std::error::Error>> {
     let output = output.map_or_else(|| default_output(input), Path::to_path_buf);
     let data = fs::read(input).map_err(|e| format!("cannot read '{}': {e}", input.display()))?;
@@ -32,6 +34,7 @@ pub fn compress(
     };
     let mut options = CompressOptions::new(level);
     options.target_size = target_size;
+    options.threads = threads;
     let result = compress_pdf(&data, &options)
         .map_err(|e| format!("cannot compress '{}': {e}", input.display()))?;
     fs::write(&output, &result.data)

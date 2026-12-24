@@ -391,6 +391,29 @@ fn detail_is_lowered_only_as_far_as_the_target_asks() {
 }
 
 #[test]
+fn only_as_many_images_as_needed_lose_detail() {
+    let mut builder = Builder::new();
+    for page in 0..4 {
+        let (width, height) = (400 + page * 8, 500);
+        let image = builder.image(width, height, photograph(width, height));
+        builder.page("q 108 0 0 135 50 50 cm /Photo Do Q", &[("Photo", image)]);
+    }
+    let data = builder.finish(Dictionary::new());
+    let full = compress(&data, CompressionLevel::Balanced);
+    let widths = |data: &[u8]| images(data).iter().map(width).collect::<Vec<_>>();
+
+    let target = full.data.len() * 9 / 10;
+    let options = CompressOptions::default().with_target_size(target);
+    let fitted = compress_pdf(&data, &options).unwrap();
+    assert_eq!(fitted.report.target_met, Some(true));
+    let same = widths(&fitted.data)
+        .iter()
+        .filter(|width| widths(&full.data).contains(width))
+        .count();
+    assert!((1..4).contains(&same), "{same}");
+}
+
+#[test]
 fn signed_documents_are_returned_as_they_came() {
     let mut builder = Builder::new();
     let image = builder.image(SCAN.0, SCAN.1, scan());

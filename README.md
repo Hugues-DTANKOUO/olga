@@ -160,7 +160,11 @@ print(report["original_size"], "→", report["compressed_size"])
 Each layered page is compared with the scan before it is accepted, and
 the result is read back before it is returned. Signed documents come back
 untouched, encrypted ones are refused. It is deterministic, offline, and
-pure Rust. Three levels: `lossless`, `balanced` (default), `small`.
+pure Rust. Three levels: `lossless`, `balanced` (default), `small`. With
+`target_size`, only as many pages as needed lose detail.
+
+It works on the thread that calls it and never starts others on its own.
+`threads=4` compresses four images at once; the bytes are the same.
 
 ## CLI
 

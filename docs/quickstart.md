@@ -113,6 +113,24 @@ if report["target_met"] is False:
     print("as small as it gets while staying readable")
 ```
 
+The work stays on the calling thread. On a machine that has processors to
+spare, ask for more with `threads`, which gives the same bytes, or
+compress several documents side by side. Olga releases the GIL, so threads
+are enough:
+
+```python
+from concurrent.futures import ThreadPoolExecutor
+
+def compress(path: Path) -> None:
+    data, _ = olgadoc.compress_pdf(path.read_bytes())
+    path.with_suffix(".small.pdf").write_bytes(data)
+
+with ThreadPoolExecutor(max_workers=4) as pool:
+    list(pool.map(compress, Path("scans").glob("*.pdf")))
+```
+
+Each page takes up to about 100 MB of memory while it is compressed.
+
 ## Next steps
 
 - Browse the [API reference](./api/index.md) for every type and method.

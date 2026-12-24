@@ -128,6 +128,10 @@ pub enum Commands {
         /// example 4MB. The report says whether it was possible.
         #[arg(long, value_name = "SIZE", value_parser = crate::commands::parse_size)]
         target_size: Option<usize>,
+
+        /// Images processed at once. The result does not depend on it.
+        #[arg(long, value_name = "N", default_value = "1")]
+        threads: std::num::NonZeroUsize,
     },
 }
 

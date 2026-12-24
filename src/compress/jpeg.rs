@@ -18,20 +18,36 @@ pub(super) enum Colors {
     Halved,
 }
 
+/// Below this many bytes, the tables that a progressive JPEG repeats for each
+/// of its passes may weigh more than what they save.
+const SMALL: usize = 4096;
+
 /// Encode an image. `None` when the encoder refuses it.
 pub(super) fn encode(image: &Raster, quality: u8, colors: Colors) -> Option<Vec<u8>> {
     let (width, height) = (image.width as u32, image.height as u32);
-    let encoder = Encoder::new(Preset::ProgressiveBalanced)
-        .quality(quality)
-        .subsampling(match colors {
-            Colors::Full => Subsampling::S444,
-            Colors::Halved => Subsampling::S420,
-        });
-    match image.channels {
-        1 => encoder.encode_gray(&image.samples, width, height),
-        _ => encoder.encode_rgb(&image.samples, width, height),
+    let encode = |preset| {
+        let encoder = Encoder::new(preset)
+            .quality(quality)
+            .subsampling(match colors {
+                Colors::Full => Subsampling::S444,
+                Colors::Halved => Subsampling::S420,
+            });
+        match image.channels {
+            1 => encoder.encode_gray(&image.samples, width, height),
+            _ => encoder.encode_rgb(&image.samples, width, height),
+        }
+        .ok()
+    };
+    let progressive = encode(Preset::ProgressiveBalanced)?;
+    if progressive.len() > SMALL {
+        return Some(progressive);
     }
-    .ok()
+    let baseline = encode(Preset::BaselineBalanced)?;
+    Some(if baseline.len() < progressive.len() {
+        baseline
+    } else {
+        progressive
+    })
 }
 
 /// How much detail a JPEG gives up: the sum of its first quantization table.

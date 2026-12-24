@@ -244,47 +244,97 @@ impl Plane {
 
     /// Largest value within `radius` of each pixel, in a square window.
     pub(super) fn maximum(&self, radius: usize) -> Self {
-        self.separable(|line, out| {
-            for (x, value) in out.iter_mut().enumerate() {
-                let window = &line[x.saturating_sub(radius)..(x + radius + 1).min(line.len())];
-                *value = window.iter().copied().max().unwrap_or(0);
+        let width = self.width;
+        let mut wide = self.values.clone();
+        for (line, out) in self
+            .values
+            .chunks_exact(width)
+            .zip(wide.chunks_exact_mut(width))
+        {
+            for shift in 1..=radius.min(width - 1) {
+                keep_largest(&mut out[shift..], line);
+                keep_largest(out, &line[shift..]);
             }
-        })
+        }
+        let mut values = wide.clone();
+        for shift in 1..=radius.min(self.height - 1) {
+            let shift = shift * width;
+            keep_largest(&mut values[shift..], &wide);
+            keep_largest(&mut values, &wide[shift..]);
+        }
+        Self { values, ..*self }
     }
 
     /// Mean of the pixels within `radius` of each pixel.
     pub(super) fn blur(&self, radius: usize) -> Self {
-        self.separable(|line, out| {
+        let width = self.width;
+        let mut wide = Vec::with_capacity(self.values.len());
+        for line in self.values.chunks_exact(width) {
             let mut sum: u32 = line.iter().take(radius).map(|&v| u32::from(v)).sum();
-            for (x, value) in out.iter_mut().enumerate() {
+            wide.extend((0..width).map(|x| {
                 sum += line.get(x + radius).map_or(0, |&v| u32::from(v));
                 if let Some(left) = x.checked_sub(radius + 1) {
                     sum -= u32::from(line[left]);
                 }
-                let count = (x + radius + 1).min(line.len()) - x.saturating_sub(radius);
-                *value = ((sum + count as u32 / 2) / count as u32) as u8;
-            }
-        })
-    }
+                Mean::of((x + radius + 1).min(width) - x.saturating_sub(radius)).of_sum(sum)
+            }));
+        }
 
-    /// Apply a one-dimensional filter to the rows, then to the columns.
-    fn separable(&self, filter: impl Fn(&[u8], &mut [u8])) -> Self {
-        let pass = |plane: &Self| {
-            let mut out = vec![0u8; plane.values.len()];
-            let mut result = vec![0u8; plane.width];
-            for (y, line) in plane.values.chunks_exact(plane.width).enumerate() {
-                filter(line, &mut result);
-                for (x, &value) in result.iter().enumerate() {
-                    out[x * plane.height + y] = value;
-                }
-            }
-            Self {
-                width: plane.height,
-                height: plane.width,
-                values: out,
+        // Whole lines at a time, which vectorizes.
+        let line = |y: usize| wide.get(y * width..(y + 1) * width);
+        let mut sums = vec![0u32; width];
+        let add = |sums: &mut [u32], line: &[u8]| {
+            for (sum, &value) in sums.iter_mut().zip(line) {
+                *sum += u32::from(value);
             }
         };
-        pass(&pass(self))
+        for y in 0..radius.min(self.height) {
+            add(&mut sums, line(y).unwrap_or_default());
+        }
+        let mut values = Vec::with_capacity(self.values.len());
+        for y in 0..self.height {
+            add(&mut sums, line(y + radius).unwrap_or_default());
+            if let Some(top) = y.checked_sub(radius + 1).and_then(line) {
+                for (sum, &value) in sums.iter_mut().zip(top) {
+                    *sum -= u32::from(value);
+                }
+            }
+            let mean = Mean::of((y + radius + 1).min(self.height) - y.saturating_sub(radius));
+            values.extend(sums.iter().map(|&sum| mean.of_sum(sum)));
+        }
+        Self { values, ..*self }
+    }
+}
+
+fn keep_largest(values: &mut [u8], others: &[u8]) {
+    for (value, &other) in values.iter_mut().zip(others) {
+        *value = (*value).max(other);
+    }
+}
+
+/// Rounded mean of a fixed number of samples, by multiplication: a division
+/// per pixel would take most of the time.
+#[derive(Clone, Copy)]
+struct Mean {
+    half: u32,
+    /// Exact for the sum of up to 256 samples.
+    inverse: u32,
+}
+
+impl Mean {
+    const PRECISION: u32 = 24;
+
+    fn of(count: usize) -> Self {
+        let count = count as u32;
+        debug_assert!(count <= 256);
+        Self {
+            half: count / 2,
+            inverse: (1u32 << Self::PRECISION).div_ceil(count),
+        }
+    }
+
+    fn of_sum(self, sum: u32) -> u8 {
+        (((sum + self.half) * self.inverse) >> Self::PRECISION) as u8
     }
 }
 
@@ -326,50 +376,94 @@ impl<'a> Stretched<'a> {
 
     /// Write row `y` of the stretched image.
     pub(super) fn row(&self, y: usize, out: &mut [u8]) {
-        let (top, bottom, wy) = self.rows[y];
-        let stride = self.width * self.channels;
-        let (top, bottom) = (
-            &self.samples[top * stride..],
-            &self.samples[bottom * stride..],
-        );
-        let pixels = out.chunks_exact_mut(self.channels);
-        for (pixel, &(left, right, wx)) in pixels.zip(&self.columns) {
-            for (channel, value) in pixel.iter_mut().enumerate() {
-                let (left, right) = (
-                    left * self.channels + channel,
-                    right * self.channels + channel,
-                );
-                let mix =
-                    |line: &[u8]| u32::from(line[left]) * (256 - wx) + u32::from(line[right]) * wx;
-                *value = ((mix(top) * (256 - wy) + mix(bottom) * wy + (1 << 15)) >> 16) as u8;
+        match self.channels {
+            1 => self.row_of::<1>(y, out),
+            _ => self.row_of::<3>(y, out),
+        }
+    }
+
+    /// Write the pixels of row `y` that `mask` selects, and only those.
+    pub(super) fn row_where(&self, y: usize, mask: &[u8], out: &mut [u8]) {
+        if !mask.contains(&1) {
+            return;
+        }
+        match self.channels {
+            1 => self.row_where_of::<1>(y, mask, out),
+            _ => self.row_where_of::<3>(y, mask, out),
+        }
+    }
+
+    fn row_of<const CHANNELS: usize>(&self, y: usize, out: &mut [u8]) {
+        let line = self.blended_row::<CHANNELS>(y);
+        let (pixels, _) = out.as_chunks_mut::<CHANNELS>();
+        for (pixel, column) in pixels.iter_mut().zip(&self.columns) {
+            *pixel = read(&line, column);
+        }
+    }
+
+    fn row_where_of<const CHANNELS: usize>(&self, y: usize, mask: &[u8], out: &mut [u8]) {
+        let line = self.blended_row::<CHANNELS>(y);
+        let (pixels, _) = out.as_chunks_mut::<CHANNELS>();
+        for ((pixel, column), &selected) in pixels.iter_mut().zip(&self.columns).zip(mask) {
+            if selected == 1 {
+                *pixel = read(&line, column);
             }
         }
     }
+
+    /// The two rows of the small image around row `y`, mixed.
+    fn blended_row<const CHANNELS: usize>(&self, y: usize) -> Vec<[u32; CHANNELS]> {
+        let (top, bottom, weight) = self.rows[y];
+        let stride = self.width * CHANNELS;
+        let (top, _) = self.samples[top * stride..][..stride].as_chunks::<CHANNELS>();
+        let (bottom, _) = self.samples[bottom * stride..][..stride].as_chunks::<CHANNELS>();
+        top.iter()
+            .zip(bottom)
+            .map(|(top, bottom)| {
+                std::array::from_fn(|i| {
+                    u32::from(top[i]) * (256 - weight) + u32::from(bottom[i]) * weight
+                })
+            })
+            .collect()
+    }
+}
+
+fn read<const CHANNELS: usize>(
+    line: &[[u32; CHANNELS]],
+    &(left, right, weight): &(usize, usize, u32),
+) -> [u8; CHANNELS] {
+    let (left, right) = (&line[left], &line[right]);
+    std::array::from_fn(|i| {
+        ((left[i] * (256 - weight) + right[i] * weight + (1 << 15)) >> 16) as u8
+    })
 }
 
 impl Bitmap {
     /// Remove isolated dots and fill isolated holes: scanner noise that costs
     /// a lot to code and shows nothing.
     pub(super) fn despeckled(&self) -> Self {
-        let (width, height) = (self.width, self.height);
-        let mut out = self.clone();
-        for y in 0..height {
-            for x in 0..width {
-                let mut neighbours = 0;
-                for ny in y.saturating_sub(1)..(y + 2).min(height) {
-                    let line = &self.pixels[ny * width..][x.saturating_sub(1)..(x + 2).min(width)];
-                    neighbours += line.iter().sum::<u8>();
-                }
-                let pixel = &mut out.pixels[y * width + x];
-                neighbours -= *pixel;
-                if *pixel == 1 && neighbours == 0 {
-                    *pixel = 0;
-                } else if *pixel == 0 && neighbours >= 7 {
-                    *pixel = 1;
-                }
+        let width = self.width;
+        let blank = vec![0u8; width];
+        // Ink of three pixels one above the other, with a blank column on
+        // each side.
+        let mut columns = vec![0u8; width + 2];
+        let mut pixels = Vec::with_capacity(self.pixels.len());
+        for y in 0..self.height {
+            let line = |y: usize| self.pixels.get(y * width..(y + 1) * width);
+            let above = y.checked_sub(1).and_then(line).unwrap_or(&blank);
+            let below = line(y + 1).unwrap_or(&blank);
+            let row = line(y).unwrap_or(&blank);
+            for (((sum, &a), &b), &c) in columns[1..].iter_mut().zip(above).zip(row).zip(below) {
+                *sum = a + b + c;
             }
+            pixels.extend(columns.windows(3).zip(row).map(|(sums, &pixel)| {
+                let ink = sums[0] + sums[1] + sums[2];
+                // One pixel of ink alone, or a hole in seven of its eight
+                // neighbours.
+                (pixel & u8::from(ink > 1)) | u8::from(ink >= 7)
+            }));
         }
-        out
+        Self { pixels, ..*self }
     }
 }
 

@@ -60,8 +60,10 @@ fn run(cli: &Cli, console: &Console) -> Result<(), Box<dyn Error>> {
             input,
             level,
             target_size,
+            threads,
         }) => {
-            let report = commands::compress(input, cli.output.as_deref(), *level, *target_size)?;
+            let output = cli.output.as_deref();
+            let report = commands::compress(input, output, *level, *target_size, *threads)?;
             // `--output` names the compressed file, not the report.
             return print_result(&json_string(&report, cli)?);
         }

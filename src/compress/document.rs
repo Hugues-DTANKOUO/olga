@@ -39,11 +39,7 @@ pub(super) fn compress(data: &[u8], options: &CompressOptions) -> IdpResult<Comp
         });
     }
 
-    let threads = options
-        .threads
-        .or_else(|| thread::available_parallelism().ok())
-        .map_or(1, |threads| threads.get());
-    let threads = options.threads.map_or(threads.min(6), |_| threads);
+    let threads = options.threads.get();
     let contents = page_contents(&document);
 
     strip_private_data(&mut document);
@@ -64,24 +60,36 @@ pub(super) fn compress(data: &[u8], options: &CompressOptions) -> IdpResult<Comp
         placements(&document).unwrap_or_default()
     };
     let referenced = images_used_as_images(&document);
+    // The smallest form found so far for each image.
+    let mut images = BTreeMap::new();
     for (i, settings) in steps.iter().enumerate() {
-        let fits = options
-            .target_size
-            .is_none_or(|target| best.len() <= target);
-        if i > 0 && fits {
+        let fits = |size: usize| options.target_size.is_none_or(|target| size <= target);
+        if i > 0 && fits(best.len()) {
             break;
         }
-        let images = reduced_images(&document, &placements, &referenced, settings, threads);
-        if images.is_empty() {
-            break;
+        let lighter = reduced_images(&document, &placements, &referenced, settings, threads);
+        let finer = keep_smallest(&mut images, lighter);
+        if finer.is_empty() {
+            continue;
         }
-        let mut candidate = document.clone();
-        let mut counts = base_images;
-        apply(&mut candidate, images, &mut counts);
-        let saved = save(&mut candidate)?;
-        if saved.len() < best.len() {
-            best = saved;
-            report.images = counts;
+        let (saved, counts) = with_images(&document, &images, base_images)?;
+        if saved.len() >= best.len() {
+            continue;
+        }
+        best = saved;
+        report.images = counts;
+        // Now that it fits, use the room left: most pages can keep the detail
+        // of the previous step.
+        if let Some(target) = options.target_size
+            && i > 0
+            && best.len() <= target
+        {
+            restore_detail(&document, &mut images, finer, target - best.len());
+            let (saved, counts) = with_images(&document, &images, base_images)?;
+            if saved.len() <= target {
+                best = saved;
+                report.images = counts;
+            }
         }
     }
 
@@ -375,6 +383,71 @@ fn reduced_images(
             && !stream.dict.has(b"Alternates");
         reduce(document, stream, placement, can_layer, settings)
     })
+}
+
+/// Bytes an image takes as it stands, and once replaced.
+fn image_size(document: &Document, id: ObjectId, replacement: Option<&Replacement>) -> usize {
+    let original = || match document.objects.get(&id) {
+        Some(Object::Stream(stream)) => stream.content.len(),
+        _ => 0,
+    };
+    replacement.map_or_else(original, Replacement::size)
+}
+
+/// Take the replacements that are smaller than the ones in `images`, and
+/// return what they replace: `None` stands for the original image.
+fn keep_smallest(
+    images: &mut BTreeMap<ObjectId, Replacement>,
+    lighter: BTreeMap<ObjectId, Replacement>,
+) -> BTreeMap<ObjectId, Option<Replacement>> {
+    let mut finer = BTreeMap::new();
+    for (id, replacement) in lighter {
+        let size = replacement.size();
+        if images.get(&id).is_none_or(|image| size < image.size()) {
+            finer.insert(id, images.insert(id, replacement));
+        }
+    }
+    finer
+}
+
+/// Give images their finer form back, as long as `room` allows. Those that
+/// ask for the least go first, so that as many as possible do.
+fn restore_detail(
+    document: &Document,
+    images: &mut BTreeMap<ObjectId, Replacement>,
+    finer: BTreeMap<ObjectId, Option<Replacement>>,
+    mut room: usize,
+) {
+    let mut finer: Vec<_> = finer
+        .into_iter()
+        .map(|(id, image)| {
+            let lighter = image_size(document, id, images.get(&id));
+            let cost = image_size(document, id, image.as_ref()).saturating_sub(lighter);
+            (cost, id, image)
+        })
+        .collect();
+    finer.sort_by_key(|(cost, id, _)| (*cost, *id));
+    for (cost, id, image) in finer {
+        let Some(left) = room.checked_sub(cost) else {
+            break;
+        };
+        room = left;
+        match image {
+            Some(image) => images.insert(id, image),
+            None => images.remove(&id),
+        };
+    }
+}
+
+/// The document with some of its images replaced.
+fn with_images(
+    document: &Document,
+    images: &BTreeMap<ObjectId, Replacement>,
+    mut counts: ImageCounts,
+) -> IdpResult<(Vec<u8>, ImageCounts)> {
+    let mut document = document.clone();
+    apply(&mut document, images.clone(), &mut counts);
+    Ok((save(&mut document)?, counts))
 }
 
 fn apply(

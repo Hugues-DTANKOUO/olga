@@ -280,7 +280,8 @@ fn compress_writes_a_readable_document_and_reports() {
 
     // `-o` names the compressed document. The report still goes to stdout.
     let chosen = folder.join("chosen.pdf");
-    let json = run_json(&["compress", input, "-o", chosen.to_str().unwrap()]);
+    let chosen_path = chosen.to_str().unwrap();
+    let json = run_json(&["compress", input, "-o", chosen_path, "--threads", "1"]);
     let written = std::fs::read(&chosen).unwrap();
     assert!(written.starts_with(b"%PDF-"));
     assert_eq!(json["compressed_size"], written.len());

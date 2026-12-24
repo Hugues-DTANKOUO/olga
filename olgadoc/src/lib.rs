@@ -28,6 +28,7 @@
 //! public class ships with full type stubs (`py.typed` + `olgadoc.pyi`).
 
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyRuntimeError};
@@ -953,6 +954,7 @@ fn parse_format_hint(s: &str) -> PyResult<api::Format> {
 ///     level: ``"lossless"``, ``"balanced"`` or ``"small"``.
 ///     target_size: Lower the detail step by step until the document fits
 ///         in this many bytes, as far as it stays readable.
+///     threads: Images processed at once. ``1`` starts no thread.
 ///
 /// Returns:
 ///     The bytes of the compressed document and a report of what was done.
@@ -961,12 +963,13 @@ fn parse_format_hint(s: &str) -> PyResult<api::Format> {
 ///     OlgaError: If the document is not a PDF, is encrypted, or is too
 ///         damaged to be rewritten safely.
 #[pyfunction]
-#[pyo3(signature = (data, *, level = "balanced", target_size = None))]
+#[pyo3(signature = (data, *, level = "balanced", target_size = None, threads = 1))]
 fn compress_pdf<'py>(
     py: Python<'py>,
     data: &[u8],
     level: &str,
     target_size: Option<usize>,
+    threads: usize,
 ) -> PyResult<(Bound<'py, PyBytes>, Py<PyAny>)> {
     let level = match level {
         "lossless" => CompressionLevel::Lossless,
@@ -980,6 +983,8 @@ fn compress_pdf<'py>(
     };
     let mut options = CompressOptions::new(level);
     options.target_size = target_size;
+    options.threads = NonZeroUsize::new(threads)
+        .ok_or_else(|| OlgaError::new_err("threads must be at least 1"))?;
     let result = py
         .detach(|| olga::compress::compress_pdf(data, &options))
         .map_err(to_py_err)?;

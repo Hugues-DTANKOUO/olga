@@ -528,6 +528,7 @@ def compress_pdf(
     *,
     level: CompressionLevel = "balanced",
     target_size: int | None = None,
+    threads: int = 1,
 ) -> tuple[bytes, CompressionReport]:
     """Store a PDF in less room, without visible loss.
 
@@ -542,6 +543,10 @@ def compress_pdf(
         target_size: Lower the detail step by step until the document fits
             in this many bytes, as far as it stays readable. The report's
             ``target_met`` tells whether it was possible.
+        threads: Images processed at once. By default the work stays on the
+            calling thread; more is faster on long scans, and takes up to
+            about 100 MB of memory each. The result is the same, and no
+            process is ever started.
 
     Returns:
         The bytes of the compressed document and a

@@ -62,18 +62,31 @@ pub enum CompressionLevel {
 }
 
 /// Options of [`compress_pdf`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct CompressOptions {
     /// Detail to start from.
     pub level: CompressionLevel,
     /// Size to reach, in bytes. Detail is lowered step by step from `level`
-    /// until the document fits, and never below what stays readable:
+    /// until the document fits, then as many images as the room allows get
+    /// theirs back. It is never lowered below what stays readable:
     /// [`CompressionReport::target_met`] tells whether it was enough.
     pub target_size: Option<usize>,
-    /// Images processed at once. Each takes up to about 100 MB of memory for
-    /// a page scanned at 300 dpi. By default, one per processor, up to 6.
-    pub threads: Option<NonZeroUsize>,
+    /// Images processed at once: one by default, on the calling thread, so
+    /// that a server or a pool of processes stays in charge of its processors
+    /// and memory. Each image takes up to about 100 MB for a page scanned at
+    /// 300 dpi. The result does not depend on it.
+    pub threads: NonZeroUsize,
+}
+
+impl Default for CompressOptions {
+    fn default() -> Self {
+        Self {
+            level: CompressionLevel::default(),
+            target_size: None,
+            threads: NonZeroUsize::MIN,
+        }
+    }
 }
 
 impl CompressOptions {
@@ -90,7 +103,7 @@ impl CompressOptions {
     }
 
     pub fn with_threads(mut self, threads: NonZeroUsize) -> Self {
-        self.threads = Some(threads);
+        self.threads = threads;
         self
     }
 }
@@ -167,7 +180,7 @@ const STEPS: [ImageSettings; 4] = {
     const fn step(
         (photo_dpi, photo_quality): (f64, u8),
         ink_dpi: f64,
-        (paper_dpi, color_dpi, layer_quality): (f64, f64, u8),
+        (paper_dpi, color_dpi, layer_quality, ink_tolerance): (f64, f64, u8, f64),
         (patch_dpi, patch_quality): (f64, u8),
     ) -> ImageSettings {
         ImageSettings {
@@ -178,16 +191,17 @@ const STEPS: [ImageSettings; 4] = {
                 paper_dpi,
                 color_dpi,
                 layer_quality,
+                ink_tolerance,
                 patch_dpi,
                 patch_quality,
             },
         }
     }
     [
-        step((200.0, 78), 300.0, (100.0, 50.0, 60), (175.0, 75)),
-        step((150.0, 68), 200.0, (75.0, 40.0, 45), (130.0, 60)),
-        step((130.0, 58), 170.0, (72.0, 30.0, 35), (110.0, 50)),
-        step((110.0, 48), 150.0, (60.0, 30.0, 30), (100.0, 45)),
+        step((200.0, 78), 300.0, (100.0, 50.0, 60, 7.0), (175.0, 75)),
+        step((150.0, 68), 200.0, (75.0, 40.0, 45, 9.0), (130.0, 60)),
+        step((130.0, 58), 170.0, (60.0, 30.0, 30, 14.0), (130.0, 55)),
+        step((110.0, 48), 140.0, (50.0, 25.0, 25, 14.0), (130.0, 50)),
     ]
 };
 
