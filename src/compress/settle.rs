@@ -185,6 +185,7 @@ mod tests {
             values: (0..across * HEIGHT.div_ceil(step))
                 .map(|i| 60 + (i * 7 % 30) as u8)
                 .collect(),
+            grain: Vec::new(),
         };
         let values: Vec<u8> = (0..WIDTH * HEIGHT)
             .map(|i| contrast(i % WIDTH, i / WIDTH))
