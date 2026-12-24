@@ -8,6 +8,13 @@ Starting with v0.2.0, each release will be documented with granular
 `Added` / `Changed` / `Fixed` / `Removed` / `Security` sections. v0.1.0
 is the single foundational cut that establishes the baseline.
 
+## [Unreleased]
+
+### Fixed
+
+- A paragraph that breaks across two pages after a short accented abbreviation (`tél.`, `réf.`, `déc.`) is joined again, as it already was after `tel.` or `Dr.`. The length of the word was counted in bytes.
+- Displaying a text primitive longer than 40 bytes could panic when an accented or non-Latin letter sat at the cut.
+
 ## [0.2.0] — 2026-12-23
 
 > PDF compression, and a thorough round of corrections in every decoder.
