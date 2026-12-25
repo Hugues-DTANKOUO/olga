@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::Arc;
 
+use super::document::truncate_chars;
 use super::geometry::{BoundingBox, Point};
 use super::hints::{HintKind, HintSource, SemanticHint};
 use super::provenance::{GeometryProvenance, GeometrySpace, ValueOrigin};
@@ -284,11 +285,7 @@ impl fmt::Display for Primitive {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.kind {
             PrimitiveKind::Text { content, .. } => {
-                let preview = if content.len() > 40 {
-                    format!("{}…", &content[..40])
-                } else {
-                    content.clone()
-                };
+                let preview = truncate_chars(content, 40);
                 write!(f, "Text({}) p{} {}", preview, self.page, self.bbox)
             }
             PrimitiveKind::Line { .. } => {

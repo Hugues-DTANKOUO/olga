@@ -74,6 +74,33 @@ fn geometry_merge_allowed_after_abbreviation() {
 }
 
 #[test]
+fn geometry_merge_counts_letters_not_bytes() {
+    // An accented letter takes two bytes, or a letter and a separate accent:
+    // "tél." is as short a word as "tel.".
+    let paragraphs = |ending: &str| {
+        let mut asm = Assembler::with_defaults();
+        asm.process_page(&page_flush(
+            0,
+            vec![text_prim_geo(0.05, 0.80, 0.9, 12.0, ending, 0, 0)],
+        ));
+        asm.process_page(&page_flush(
+            1,
+            vec![text_prim_geo(0.05, 0.05, 0.9, 12.0, "514 555 0100", 1, 1)],
+        ));
+        asm.finish().root.children.len()
+    };
+
+    for abbreviation in ["tel.", "tél.", "re\u{301}f.", "déc.", "Éts."] {
+        let ending = format!("contact the office, {abbreviation}");
+        assert_eq!(paragraphs(&ending), 1, "{abbreviation} is an abbreviation");
+    }
+    for word in ["cafe.", "café.", "été passé."] {
+        let ending = format!("contact the office, {word}");
+        assert_eq!(paragraphs(&ending), 2, "{word} ends a sentence");
+    }
+}
+
+#[test]
 fn geometry_merge_blocked_by_exclamation() {
     // "Amazing!" ends with ! → geometry merge blocked regardless.
     let mut asm = Assembler::with_defaults();

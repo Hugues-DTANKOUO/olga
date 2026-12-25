@@ -48,6 +48,8 @@
 //! the actual grid dimensions is clamped to fit. A warning is emitted for
 //! each clamped span to aid debugging of malformed decoder output.
 
+use unicode_normalization::UnicodeNormalization;
+
 use crate::error::{Warning, WarningKind};
 use crate::model::provenance::StructureSource;
 use crate::model::{BoundingBox, DocumentNode, NodeKind, Primitive};

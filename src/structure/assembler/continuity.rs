@@ -137,7 +137,7 @@ impl Assembler {
                 let last_word_len = trimmed
                     .rsplit(|c: char| c.is_whitespace())
                     .next()
-                    .map(|w| w.len())
+                    .map(|w| w.nfc().count())
                     .unwrap_or(0);
                 if last_word_len > 4 {
                     return false;

@@ -13,7 +13,7 @@ use std::ops::Range;
 ///
 /// Unlike `&text[..n]` which operates on bytes and can panic on multi-byte
 /// characters (é, –, 中, etc.), this always splits at a character boundary.
-fn truncate_chars(text: &str, max_chars: usize) -> String {
+pub(super) fn truncate_chars(text: &str, max_chars: usize) -> String {
     let char_count = text.chars().count();
     if char_count <= max_chars {
         text.to_string()
