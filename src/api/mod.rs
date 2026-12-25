@@ -13,13 +13,13 @@
 //!
 //! // Pages are 1-based on the public API.
 //! for page in doc.pages() {
-//!     println!("page {} — {} chars", page.number(), page.text().len());
+//!     println!("page {} — {} chars", page.number(), page.text().chars().count());
 //! }
 //!
 //! // Or grab per-page text as a map.
 //! let by_page = doc.text_by_page();
 //! for (n, content) in &by_page {
-//!     println!("page {n}: {} chars", content.len());
+//!     println!("page {n}: {} chars", content.chars().count());
 //! }
 //! # Ok::<(), olga::api::Error>(())
 //! ```

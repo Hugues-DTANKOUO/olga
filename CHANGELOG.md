@@ -10,6 +10,10 @@ is the single foundational cut that establishes the baseline.
 
 ## [Unreleased]
 
+## [0.2.1] — 2026-12-25
+
+> Two corrections for accented text.
+
 ### Fixed
 
 - A paragraph that breaks across two pages after a short accented abbreviation (`tél.`, `réf.`, `déc.`) is joined again, as it already was after `tel.` or `Dr.`. The length of the word was counted in bytes.
@@ -136,7 +140,8 @@ an MkDocs site, and a full CI/CD pipeline publishing to crates.io and
 PyPI. The public API is stable enough for evaluation and prototyping;
 expect minor breaking changes on the path to 1.0.
 
-[Unreleased]: https://github.com/Hugues-DTANKOUO/olga/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Hugues-DTANKOUO/olga/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/Hugues-DTANKOUO/olga/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/Hugues-DTANKOUO/olga/compare/v0.1.3...v0.2.0
 [0.1.3]: https://github.com/Hugues-DTANKOUO/olga/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/Hugues-DTANKOUO/olga/compare/v0.1.1...v0.1.2

@@ -1532,7 +1532,7 @@ dependencies = [
 
 [[package]]
 name = "olga"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "assert_cmd",
  "clap",
@@ -1560,7 +1560,7 @@ dependencies = [
 
 [[package]]
 name = "olgadoc"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "olga",
  "pyo3",
